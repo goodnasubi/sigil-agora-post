@@ -20,6 +20,7 @@ use contract.anonymous;
 use contract.assemble_post_page;
 use contract.block_user;
 use contract.body_char_count;
+use contract.can_act;
 use contract.clamp_page_size;
 use contract.clock_snapshot;
 use contract.create_post_text;
@@ -142,6 +143,7 @@ pub struct Service {
   follow_hits: List<RateEntry>,
   reply_hits: List<RateEntry>,
   like_hits: List<RateEntry>,
+  attachment_root: Option<String>,
 }
 
 pub fn profiles_table() -> String
@@ -895,7 +897,7 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     Ok(d) => Ok(d),
     Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
   };
-  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, next_outbox_id: 1, next_batch_id: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, next_outbox_id: 1, next_batch_id: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new(), attachment_root: None };
   let mut tx = begin(&mut service)?;
   let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
     Ok(f) => Ok(f),
@@ -921,6 +923,13 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     }
   }
   match migrate_notifications(&mut service) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = close_service(service);
+      return Err(e);
+    }
+  }
+  match migrate_attachments(&mut service) {
     Ok(_) => {}
     Err(e) => {
       let _ = close_service(service);
@@ -1371,7 +1380,7 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
   ensures none
   effects fs, random
 {
-  return create_entry(&mut service, &sub, &operation_id, 0, &body, now);
+  return create_entry(&mut service, &sub, &operation_id, 0, &body, &List.new(), now);
 }
 
 pub fn create_reply(service: &mut Service, sub: &Bytes, operation_id: &String, parent_id: Int, body: &String, now: Int) -> Result<Int, ServiceError>
@@ -1383,10 +1392,10 @@ pub fn create_reply(service: &mut Service, sub: &Bytes, operation_id: &String, p
   if parent_id <= 0 {
     return Err(ServiceError.InvalidInput);
   }
-  return create_entry(&mut service, &sub, &operation_id, parent_id, &body, now);
+  return create_entry(&mut service, &sub, &operation_id, parent_id, &body, &List.new(), now);
 }
 
-fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, parent_id: Int, body: &String, now: Int) -> Result<Int, ServiceError>
+fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, parent_id: Int, body: &String, attachments: &List<String>, now: Int) -> Result<Int, ServiceError>
   intent "投稿と返信の作成の共通部分。親の指定がなければ投稿の上限、あれば返信の上限で数える"
   requires none
   ensures none
@@ -1408,11 +1417,15 @@ fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, paren
       return Err(ServiceError.RateLimited(wait));
     }
   }
+  let fingerprint = attachment_fingerprint(&attachments);
+  if !replay && attachments.len() > 0 {
+    validate_pending_attachments(&mut service, actor.subject, &attachments, now)?;
+  }
   seed_post_ids(&mut service)?;
   let clk = clock_snapshot(now);
   let prev_notif_len = service.store.notifications.len();
   let mut post_id = 0;
-  match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), parent_id, 0) {
+  match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), parent_id, attachments.len()) {
     Ok(id) => {
       post_id = id;
     }
@@ -1421,6 +1434,9 @@ fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, paren
     }
   }
   if replay {
+    if attachments.len() > 0 {
+      check_attachment_replay(&mut service, post_id, &fingerprint)?;
+    }
     return Ok(post_id);
   }
   let mut post = empty_post();
@@ -1455,6 +1471,9 @@ fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, paren
     Err(e) => {
       return Err(stop_after_failure(&mut service, &mut tx, &e));
     }
+  }
+  if attachments.len() > 0 {
+    link_attachments(&mut service, &mut tx, actor.subject, post_id, &attachments, &fingerprint)?;
   }
   persist_new_notifications(&mut service, &mut tx, prev_notif_len)?;
   commit(&mut service, &mut tx)?;
@@ -1580,9 +1599,11 @@ fn persist_deleted_post(service: &mut Service, post_id: Int, audit: &Option<Audi
       return Err(stop_after_failure(&mut service, &mut tx, &e));
     }
   }
+  let mut revoked = List.new();
   // 墓標になった投稿への反応は、同じトランザクションで消す（反応から投稿を辿れなくする）。
   if state_code(&post.state) == 1 {
     delete_likes_of(&mut service, &mut tx, post_id)?;
+    revoked = revoke_attachments(&mut service, &mut tx, post_id)?;
   }
   match audit {
     Some(log) => {
@@ -1596,6 +1617,7 @@ fn persist_deleted_post(service: &mut Service, post_id: Int, audit: &Option<Audi
     None => {}
   }
   commit(&mut service, &mut tx)?;
+  remove_revoked_files(&service, &revoked);
   return Ok(true);
 }
 
@@ -3533,4 +3555,583 @@ pub fn mark_batch_enqueued(service: &mut Service, batch_id: Int, now: Int) -> Re
     }
   }
   return commit(&mut service, &mut tx);
+}
+
+// --- 添付画像 ---
+
+pub fn attachment_lifetime() -> Int
+  intent "登録済みで未参照の画像を保持する秒数"
+  requires none
+  ensures none
+  effects none
+{
+  return 86400;
+}
+
+pub fn attachment_byte_limit() -> Int
+  intent "登録要求と配信用に再符号化した画像に共通のバイト上限"
+  requires none
+  ensures none
+  effects none
+{
+  return 1048576;
+}
+
+fn migrate_attachments(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "添付の所有・寿命・公開状態と、冪等再送の指紋を保存する表を追加する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let exists = match rel_table_exists(&service.database, &mut tx, &"attachments") {
+    Ok(v) => Ok(v),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  if exists {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(true);
+  }
+  let mut files = List.new();
+  files.push(column("name", tag_str()));
+  files.push(column("owner", tag_int()));
+  files.push(column("created_at", tag_int()));
+  files.push(column("post_id", tag_int()));
+  files.push(column("position", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"attachments", &files, &"name") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &"attachments_post", &"attachments", &"post_id", false) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut fingerprints = List.new();
+  fingerprints.push(column("post_id", tag_int()));
+  fingerprints.push(column("digest", tag_bytes()));
+  match rel_create_table(&service.database, &mut tx, &"attachment_operations", &fingerprints, &"post_id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+fn attachment_row(name: &String, owner: Int, created: Int, post: Int, position: Int) -> List<Value>
+  intent "添付の表の行を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.StrVal(name.clone()));
+  row.push(Value.IntVal(owner));
+  row.push(Value.IntVal(created));
+  row.push(Value.IntVal(post));
+  row.push(Value.IntVal(position));
+  return row;
+}
+
+fn attachment_name_at(names: &List<String>, index: Int) -> String
+  intent "添付 ID を配列から取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match names.get(index) {
+    Some(name) => name.clone(),
+    None => "",
+  };
+}
+
+fn attachment_fingerprint(names: &List<String>) -> Bytes
+  intent "添付の順序を含めた冪等再送の指紋を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut data = Bytes.new();
+  let mut i = 0;
+  while i < names.len() {
+    data.extend(&attachment_name_at(&names, i).as_bytes());
+    data.push(0);
+    i = i + 1;
+  }
+  if data.byte_len() == 0 {
+    return data;
+  }
+  return sha256(&data);
+}
+
+fn valid_attachment_name(name: &String) -> Bool
+  intent "このサービスが生成する画像ファイル名だけを認める"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = name.as_bytes();
+  if bytes.byte_len() != 36 && bytes.byte_len() != 37 {
+    return false;
+  }
+  let mut i = 0;
+  while i < 32 {
+    let c = bytes.get(i).unwrap_or(0);
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  let mut suffix = Bytes.new();
+  while i < bytes.byte_len() {
+    suffix.push(bytes.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return suffix == ".jpg".as_bytes() || suffix == ".png".as_bytes() || suffix == ".webp".as_bytes();
+}
+
+fn new_attachment_name(extension: &String) -> Result<String, ServiceError>
+  intent "128 ビットの OS 乱数から不透明な添付 ID を発行する"
+  requires none
+  ensures none
+  effects random
+{
+  let entropy = match random.bytes(16) {
+    Some(b) => Ok(b),
+    None => Err(ServiceError.EntropyUnavailable),
+  }?;
+  let digits = "0123456789abcdef".as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < 16 {
+    let b = entropy.get(i).unwrap_or(0);
+    out.push(digits.get(b / 16).unwrap_or(0));
+    out.push(digits.get(b % 16).unwrap_or(0));
+    i = i + 1;
+  }
+  out.extend(&extension.as_bytes());
+  return Ok(out.to_string_utf8().unwrap_or(""));
+}
+
+pub fn enable_attachments(service: &mut Service, root: String, now: Int) -> Result<Bool, ServiceError>
+  intent "専用の配信ルートを設定し、未参照の期限切れ画像と前回の中断で残った画像を回収する"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.attachment_root.is_some() || root.is_empty() || now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let dir = match fs.open_dir(&Path.new(&root)) {
+    Ok(d) => Ok(d),
+    Err(_) => Err(ServiceError.Db("attachment_directory")),
+  }?;
+  let mut done = false;
+  while !done {
+    let entries = match dir.read_entries(1024) {
+      Ok(items) => Ok(items),
+      Err(_) => Err(ServiceError.Db("attachment_directory")),
+    }?;
+    done = entries.len() == 0;
+    let mut i = 0;
+    while i < entries.len() {
+      match entries.get(i) {
+        Some(entry) => {
+          let name = entry.name();
+          if entry.is_file() && valid_attachment_name(&name) {
+            let mut tx = begin(&mut service)?;
+            let row = read_attachment(&mut service, &mut tx, &name)?;
+            let _ = tx_rollback(&mut tx, &mut service.database);
+            if row.is_none() {
+              remove_attachment_file(&dir, &name)?;
+            }
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+  }
+  service.attachment_root = Some(root);
+  purge_attachments(&mut service, now)?;
+  return Ok(true);
+}
+
+fn remove_attachment_file(dir: &Dir, name: &String) -> Result<Bool, ServiceError>
+  intent "既に回収したファイルも成功として扱い、ディレクトリを同期する"
+  requires none
+  ensures none
+  effects fs
+{
+  match dir.remove_file(&Path.new(&name)) {
+    Ok(_) => {
+      if dir.sync().is_err() {
+        return Err(ServiceError.Db("attachment_sync"));
+      }
+    }
+    Err(IoError.NotFound(_)) => {}
+    Err(_) => {
+      return Err(ServiceError.Db("attachment_remove"));
+    }
+  }
+  return Ok(true);
+}
+
+fn read_attachment(service: &mut Service, tx: &mut Tx, name: &String) -> Result<Option<List<Value>>, ServiceError>
+  intent "添付を主キーで取り出す"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&service.database, &mut tx, &"attachments", &Value.StrVal(name.clone())) {
+    Ok(found) => Ok(found),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+}
+
+fn open_attachment_dir(service: &Service) -> Result<Dir, ServiceError>
+  intent "設定済みの添付専用ディレクトリを開く"
+  requires none
+  ensures none
+  effects fs
+{
+  return match service.attachment_root.clone() {
+    Some(root) => match fs.open_dir(&Path.new(&root)) {
+      Ok(dir) => Ok(dir),
+      Err(_) => Err(ServiceError.Db("attachment_directory")),
+    },
+    None => Err(ServiceError.InvalidInput),
+  };
+}
+
+pub fn register_sanitized_attachment(service: &mut Service, sub: &Bytes, extension: &String, image: &Bytes, now: Int) -> Result<String, ServiceError>
+  intent "信頼した画像処理から受け取った再符号化済みの画像を、認証済みの主体に登録する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if now < 0 || image.byte_len() == 0 || image.byte_len() > attachment_byte_limit() || (extension != ".jpg" && extension != ".png" && extension != ".webp") {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  if actor.subject <= 0 || !can_act(&service.store, &actor) {
+    return Err(ServiceError.Forbidden);
+  }
+  let dir = open_attachment_dir(&service)?;
+  let name = new_attachment_name(&extension)?;
+  let mut tx = begin(&mut service)?;
+  let occupied = read_attachment(&mut service, &mut tx, &name)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  if occupied.is_some() {
+    return Err(ServiceError.Conflict);
+  }
+  let mut file = match dir.create_file(&Path.new(&name)) {
+    Ok(f) => Ok(f),
+    Err(_) => Err(ServiceError.Db("attachment_create")),
+  }?;
+  let written = file.write_all(&image).is_ok() && file.sync_all().is_ok();
+  let closed = file.close().is_ok();
+  if !written || !closed || dir.sync().is_err() {
+    let _ = remove_attachment_file(&dir, &name);
+    return Err(ServiceError.Db("attachment_write"));
+  }
+  let mut add = begin(&mut service)?;
+  match rel_insert(&service.database, &mut add, &"attachments", &attachment_row(&name, actor.subject, now, 0, 0)) {
+    Ok(_) => {}
+    Err(e) => {
+      let error = abandon(&mut service, &mut add, &e);
+      let _ = remove_attachment_file(&dir, &name);
+      return Err(error);
+    }
+  }
+  // コミットの成否が不明ならファイルを保持し、再起動時に復旧後の表に照らして回収する。
+  commit(&mut service, &mut add)?;
+  return Ok(name);
+}
+
+pub fn create_post_with_attachments(service: &mut Service, sub: &Bytes, operation_id: &String, body: &String, attachments: &List<String>, now: Int) -> Result<Int, ServiceError>
+  intent "登録済み画像を投稿と同時に公開する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if attachments.len() > 4 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let mut i = 0;
+  while i < attachments.len() {
+    if !valid_attachment_name(&attachment_name_at(&attachments, i)) {
+      return Err(ServiceError.InvalidInput);
+    }
+    i = i + 1;
+  }
+  return create_entry(&mut service, &sub, &operation_id, 0, &body, &attachments, now);
+}
+
+fn validate_pending_attachments(service: &mut Service, subject: Int, names: &List<String>, now: Int) -> Result<Bool, ServiceError>
+  intent "確定前に、添付 ID の重複、所有者、未参照状態と寿命を検査する"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = open_attachment_dir(&service)?;
+  let mut tx = begin(&mut service)?;
+  let mut i = 0;
+  while i < names.len() {
+    let name = attachment_name_at(&names, i);
+    let mut j = 0;
+    while j < i {
+      if attachment_name_at(&names, j) == name {
+        let _ = tx_rollback(&mut tx, &mut service.database);
+        return Err(ServiceError.InvalidInput);
+      }
+      j = j + 1;
+    }
+    let found = read_attachment(&mut service, &mut tx, &name)?;
+    let mut allowed = false;
+    match found {
+      Some(row) => {
+        let created = int_column(&row, 2);
+        allowed = int_column(&row, 1) == subject && int_column(&row, 3) == 0 && now >= created && now - created < attachment_lifetime();
+      }
+      None => {}
+    }
+    if !allowed {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(ServiceError.Forbidden);
+    }
+    i = i + 1;
+  }
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return Ok(true);
+}
+
+fn link_attachments(service: &mut Service, tx: &mut Tx, subject: Int, post_id: Int, names: &List<String>, digest: &Bytes) -> Result<Bool, ServiceError>
+  intent "投稿を記録するトランザクションに添付の公開と冪等再送用の指紋も含める"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut i = 0;
+  while i < names.len() {
+    let name = attachment_name_at(&names, i);
+    match rel_replace(&service.database, &mut tx, &"attachments", &attachment_row(&name, subject, 0, post_id, i)) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+    i = i + 1;
+  }
+  let mut row = List.new();
+  row.push(Value.IntVal(post_id));
+  row.push(Value.BytesVal(digest.clone()));
+  return match rel_insert(&service.database, &mut tx, &"attachment_operations", &row) {
+    Ok(_) => Ok(true),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  };
+}
+
+fn check_attachment_replay(service: &mut Service, post_id: Int, digest: &Bytes) -> Result<Bool, ServiceError>
+  intent "再送された添付 ID と順序が最初の要求と一致することを確認する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let found = match rel_get(&service.database, &mut tx, &"attachment_operations", &Value.IntVal(post_id)) {
+    Ok(row) => Ok(row),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  match found {
+    Some(row) => {
+      if byte_column(&row, 1) == digest.clone() {
+        return Ok(true);
+      }
+    }
+    None => {}
+  }
+  return Err(ServiceError.Conflict);
+}
+
+fn revoke_attachments(service: &mut Service, tx: &mut Tx, post_id: Int) -> Result<List<String>, ServiceError>
+  intent "墓標と同時に全添付の参照を消去する"
+  requires none
+  ensures none
+  effects fs
+{
+  let bound = Some(Value.IntVal(post_id));
+  let rows = match rel_scan_index(&service.database, &mut tx, &"attachments_post", &bound, &bound, &ScanOrder.Asc, -1) {
+    Ok(found) => Ok(found),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  }?;
+  let mut names = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let name = str_column(&row, 0);
+        match rel_delete(&service.database, &mut tx, &"attachments", &Value.StrVal(name.clone())) {
+          Ok(_) => {
+            names.push(name);
+          }
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(names);
+}
+
+fn remove_revoked_files(service: &Service, names: &List<String>)
+  intent "公開権限はコミットで失効済み。削除に失敗したファイルは起動時に回収する"
+  requires none
+  ensures none
+  effects fs
+{
+  if names.len() == 0 {
+    return;
+  }
+  match open_attachment_dir(&service) {
+    Ok(dir) => {
+      let mut i = 0;
+      while i < names.len() {
+        let _ = remove_attachment_file(&dir, &attachment_name_at(&names, i));
+        i = i + 1;
+      }
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn public_attachments(service: &mut Service, post_id: Int) -> Result<List<String>, ServiceError>
+  intent "公開済みの投稿に付いた画像 ID を投稿時の順序で返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if post_id <= 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let mut tx = begin(&mut service)?;
+  let bound = Some(Value.IntVal(post_id));
+  let rows = match rel_scan_index(&service.database, &mut tx, &"attachments_post", &bound, &bound, &ScanOrder.Asc, 4) {
+    Ok(found) => Ok(found),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let mut out = List.new();
+  let mut pos = 0;
+  while pos < rows.len() {
+    let mut i = 0;
+    while i < rows.len() {
+      match rows.get(i) {
+        Some(row) => {
+          if int_column(&row, 4) == pos {
+            out.push(str_column(&row, 0));
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+    pos = pos + 1;
+  }
+  return Ok(out);
+}
+
+pub fn attachment_is_public(service: &mut Service, path: &Bytes) -> Bool
+  intent "sigix の認可照会に、確定した添付参照があるときだけ許可を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let prefix = "/attachments/".as_bytes();
+  if service.attachment_root.is_none() || path.byte_len() < prefix.byte_len() || path.byte_len() > prefix.byte_len() + 37 {
+    return false;
+  }
+  let mut i = 0;
+  while i < prefix.byte_len() {
+    if path.get(i) != prefix.get(i) {
+      return false;
+    }
+    i = i + 1;
+  }
+  let mut name_bytes = Bytes.new();
+  while i < path.byte_len() {
+    name_bytes.push(path.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  let name = name_bytes.to_string_utf8().unwrap_or("");
+  if !valid_attachment_name(&name) {
+    return false;
+  }
+  match begin(&mut service) {
+    Ok(transaction) => {
+      let mut tx = transaction;
+      let found = read_attachment(&mut service, &mut tx, &name);
+      if found.is_ok() {
+        let _ = tx_rollback(&mut tx, &mut service.database);
+      }
+      return match found {
+        Ok(Some(row)) => int_column(&row, 3) > 0,
+        _ => false,
+      };
+    }
+    Err(_) => {
+      return false;
+    }
+  }
+}
+
+pub fn purge_attachments(service: &mut Service, now: Int) -> Result<Int, ServiceError>
+  intent "期限切れの未参照画像を回収する。公開済み画像は投稿が削除されるまで保持する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let bound = Some(Value.IntVal(0));
+  let pending = match rel_scan_index(&service.database, &mut tx, &"attachments_post", &bound, &bound, &ScanOrder.Asc, -1) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  let mut expired = List.new();
+  let mut i = 0;
+  while i < pending.len() {
+    match pending.get(i) {
+      Some(row) => {
+        let created = int_column(&row, 2);
+        if now >= created && now - created >= attachment_lifetime() {
+          let name = str_column(&row, 0);
+          match rel_delete(&service.database, &mut tx, &"attachments", &Value.StrVal(name.clone())) {
+            Ok(_) => {
+              expired.push(name);
+            }
+            Err(e) => {
+              return Err(abandon(&mut service, &mut tx, &e));
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if expired.len() == 0 {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+  } else {
+    commit(&mut service, &mut tx)?;
+    remove_revoked_files(&service, &expired);
+  }
+  return Ok(expired.len());
 }

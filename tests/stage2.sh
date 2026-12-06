@@ -15,6 +15,8 @@ stash_sha=860185225ca88beea5a1d45e6ebde94cc4c4162d
 rune_auth_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 raven_sha=c78e06f7e2a5494f1dd6d13f6849bd7cd3021339
+sigix_sha=1abdf6ea1724578acf195938321fd711697ea1f6
+stage=${1:-stage2}
 repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -57,13 +59,13 @@ for module in rune_auth rune_users rune_sessions rune_sessions_persistent; do
 done
 cp "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$root/"
 cp "$repo_root"/tests/stage2.sigil "$root/tests/"
-if [[ ${1:-} == stage3 || ${1:-} == stage4 || ${1:-} == stage5 ]]; then
+if [[ $stage == stage3 || $stage == stage4 || $stage == stage5 || $stage == stage6 ]]; then
   cp "$repo_root"/tests/stage3.sigil "$root/tests/"
 fi
-if [[ ${1:-} == stage4 || ${1:-} == stage5 ]]; then
+if [[ $stage == stage4 || $stage == stage5 || $stage == stage6 ]]; then
   cp "$repo_root"/tests/stage4.sigil "$root/tests/"
 fi
-if [[ ${1:-} == stage5 ]]; then
+if [[ $stage == stage5 || $stage == stage6 ]]; then
   herald_root=$(pinned HERALD_QUEUE_ROOT https://github.com/goodnasubi/sigil-herald-queue.git "$herald_sha" sigil-herald-queue)
   raven_root=$(pinned RAVEN_MAIL_ROOT https://github.com/goodnasubi/sigil-raven-mail.git "$raven_sha" sigil-raven-mail)
   for module in herald_queue herald_persistence; do
@@ -74,6 +76,13 @@ if [[ ${1:-} == stage5 ]]; then
   done
   cp "$repo_root/agora_mail.sigil" "$root/"
   cp "$repo_root"/tests/stage5.sigil "$root/tests/"
+fi
+
+if [[ $stage == stage6 ]]; then
+  sigix_root=$(pinned SIGIX_SOURCE_ROOT https://github.com/goodnasubi/sigix.git "$sigix_sha" sigix)
+  cp -R "$sigix_root/sigix" "$root/"
+  cp "$repo_root/agora_attachments_http.sigil" "$root/"
+  cp "$repo_root/tests/stage6.sigil" "$root/tests/"
 fi
 
 run_stage() {
@@ -133,13 +142,28 @@ run_stage() {
   printf '%s ok (evaluator and native)\n' "$stage"
 }
 
-if [[ ${1:-} == stage5 ]]; then
+if [[ $stage == stage6 ]]; then
+  "$sigil" fmt --check "$repo_root/agora_attachments_http.sigil" "$repo_root/tests/stage6.sigil"
+  "$sigil" check --root "$root" "$root/tests/stage6.sigil"
+  bin="$scratch/stage6-bin"
+  mkdir "$bin"
+  for entry in main prepare force_remove; do
+    "$sigil" build --root "$root" "$root/tests/stage6.sigil" "$entry" -o "$bin/$entry"
+  done
+  "$sigil" build --root "$sigix_root" "$sigix_root/main.sigil" main -o "$bin/sigix"
+  python=${PYTHON:-python3}
+  for mode in evaluator native; do
+    "$python" "$repo_root/tests/stage6.py" "$mode" "$sigil" "$root" "$sigix_root" "$bin"
+  done
+fi
+
+if [[ $stage == stage5 || $stage == stage6 ]]; then
   run_stage stage5
 fi
-if [[ ${1:-} == stage4 || ${1:-} == stage5 ]]; then
+if [[ $stage == stage4 || $stage == stage5 || $stage == stage6 ]]; then
   run_stage stage4
 fi
-if [[ ${1:-} == stage3 || ${1:-} == stage4 || ${1:-} == stage5 ]]; then
+if [[ $stage == stage3 || $stage == stage4 || $stage == stage5 || $stage == stage6 ]]; then
   run_stage stage3
 fi
 run_stage stage2

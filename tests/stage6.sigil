@@ -1,0 +1,175 @@
+module tests.stage6
+  targets server
+  trust none
+
+use agora_attachments_http.serve_attachments;
+use agora_auth.Auth;
+use agora_auth.close_auth;
+use agora_auth.open_auth;
+use agora_auth.sign_up;
+use agora_auth.start_session;
+use agora_service.Service;
+use agora_service.close_service;
+use agora_service.create_profile;
+use agora_service.default_post_limit;
+use agora_service.default_post_window;
+use agora_service.enable_attachments;
+use agora_service.force_delete;
+use agora_service.get_post_public;
+use agora_service.open_service;
+use agora_service.public_attachments;
+use agora_service.register_sanitized_attachment;
+use contract.DeleteReason;
+use rune_auth.hex;
+use sigix.text.parse_dec;
+
+fn lab_auth() -> Result<Auth, Bool>
+  intent "試験用の利用者・セッションを開く"
+  requires none
+  ensures none
+  effects fs
+{
+  return open_auth("users", "sessions", 4096);
+}
+
+fn lab_service(operators: List<Bytes>) -> Result<Service, Bool>
+  intent "試験用の投稿ストアを開き、添付の回収を実行する"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let mut service = open_service("buzz", operators, default_post_limit(), default_post_window()).map_err(|e| false)?;
+  enable_attachments(&mut service, "images", clock.unix_seconds().unwrap_or(-1)).map_err(|e| false)?;
+  return Ok(service);
+}
+
+fn seed_user(auth: &mut Auth, name: &String, now: Int) -> Result<Bytes, Bool>
+  intent "認証済み HTTP 要求に使う試験専用アカウントとセッションを作る"
+  requires none
+  ensures none
+  effects fs, random, task.suspend
+{
+  let id = sign_up(&mut auth, &name.as_bytes(), &Secret.from_bytes("test password for stage six".as_bytes()), now)?;
+  let token = start_session(&mut auth, &id, now, 3600)?;
+  fs.write_bytes(&Path.new(&name), &hex(&token.expose()), 64).map_err(|e| false)?;
+  return Ok(id);
+}
+
+fn seed() -> Result<Bool, Bool>
+  intent "所有者・別利用者・運用者と期限切れ添付を用意する"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  let now = clock.unix_seconds().unwrap_or(-1);
+  let mut auth = lab_auth()?;
+  let owner = seed_user(&mut auth, &"owner", now)?;
+  let other = seed_user(&mut auth, &"other", now)?;
+  let operator = seed_user(&mut auth, &"operator", now)?;
+  fs.write_bytes(&Path.new(&"operator.id"), &operator, 16).map_err(|e| false)?;
+  let _ = close_auth(auth);
+  let mut service = lab_service(List.new())?;
+  create_profile(&mut service, &owner, &"owner", &"Owner", now).map_err(|e| false)?;
+  create_profile(&mut service, &other, &"other", &"Other", now).map_err(|e| false)?;
+  create_profile(&mut service, &operator, &"operator", &"Operator", now).map_err(|e| false)?;
+  let png = fs.read_bytes(&Path.new(&"clean.png"), 1048576).map_err(|e| false)?;
+  let expired = register_sanitized_attachment(&mut service, &owner, &".png", &png, now - 86400).map_err(|e| false)?;
+  fs.write_bytes(&Path.new(&"expired"), &expired.as_bytes(), 37).map_err(|e| false)?;
+  close_service(service).map_err(|e| false)?;
+  return Ok(true);
+}
+
+pub fn prepare() -> Int
+  intent "統合試験の実データを作る"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  if seed().is_ok() {
+    return 0;
+  }
+  return 1;
+}
+
+pub fn force_remove() -> Int
+  intent "実部品の運用者操作で墓標にし、本文と添付参照が消えたことを確認する"
+  requires none
+  ensures none
+  effects clock, env, fs
+{
+  let id = env_port(&"AGORA_TEST_POST");
+  match fs.read_bytes(&Path.new(&"operator.id"), 16) {
+    Ok(operator) => {
+      let mut operators = List.new();
+      operators.push(operator.clone());
+      match lab_service(operators) {
+        Ok(opened) => {
+          let mut service = opened;
+          if force_delete(&mut service, &operator, id, DeleteReason.PolicyViolation, clock.unix_seconds().unwrap_or(-1)).is_err() {
+            return 1;
+          }
+          match get_post_public(&service, id) {
+            Ok(post) => {
+              if !post.is_tombstone || !post.body.is_empty() || post.attachment_count != 0 {
+                return 1;
+              }
+            }
+            Err(_) => {
+              return 1;
+            }
+          }
+          match public_attachments(&mut service, id) {
+            Ok(names) => {
+              if names.len() != 0 {
+                return 1;
+              }
+            }
+            Err(_) => {
+              return 1;
+            }
+          }
+          if close_service(service).is_ok() {
+            return 0;
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return 1;
+}
+
+fn env_port(name: &String) -> Int
+  intent "試験用ループバックポートを環境変数から読む"
+  requires none
+  ensures none
+  effects env
+{
+  return parse_dec(&env.get(&name).unwrap_or("").as_bytes()).unwrap_or(0);
+}
+
+pub fn main() -> Int
+  intent "本番と同じ HTTP 入口を試験用 DB 上で起動する"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let app_port = env_port(&"AGORA_TEST_PORT");
+  let sanitizer_port = env_port(&"AGORA_SANITIZER_PORT");
+  if app_port == 0 || sanitizer_port == 0 {
+    return 1;
+  }
+  match lab_service(List.new()) {
+    Ok(service) => {
+      match lab_auth() {
+        Ok(auth) => {
+          return serve_attachments(service, auth, app_port, sanitizer_port);
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return 1;
+}
