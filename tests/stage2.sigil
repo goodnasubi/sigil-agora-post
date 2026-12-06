@@ -1,0 +1,409 @@
+module tests.stage2
+  targets server
+  trust none
+
+use agora_auth.authenticate;
+use agora_auth.close_auth;
+use agora_auth.open_auth;
+use agora_auth.sign_up;
+use agora_auth.start_session;
+use agora_service.ServiceError;
+use agora_service.close_service;
+use agora_service.create_post;
+use agora_service.create_profile;
+use agora_service.delete_own_post;
+use agora_service.force_delete;
+use agora_service.get_post_public;
+use agora_service.get_profile;
+use agora_service.get_profile_by_handle;
+use agora_service.http_status;
+use agora_service.open_service;
+use agora_service.suspend;
+use agora_service.update_profile;
+use contract.DeleteReason;
+
+fn expect(ok: Bool, message: String) -> Int
+  intent "失敗した検査を報告して数える"
+  requires none
+  ensures none
+  effects console
+{
+  if ok {
+    return 0;
+  }
+  console.log(&message);
+  return 1;
+}
+
+fn tag(error: &ServiceError) -> String
+  intent "エラーの種類を名前にする（試験の比較用）"
+  requires none
+  ensures none
+  effects none
+{
+  return match error {
+    ServiceError.Unauthenticated => "unauthenticated",
+    ServiceError.Forbidden => "forbidden",
+    ServiceError.InvalidInput => "invalid",
+    ServiceError.Conflict => "conflict",
+    ServiceError.NotFound => "notfound",
+    ServiceError.HandleTaken => "handle_taken",
+    ServiceError.ProfileExists => "profile_exists",
+    ServiceError.RateLimited(_) => "rate_limited",
+    ServiceError.EntropyUnavailable => "entropy",
+    ServiceError.Db(_) => "db",
+    ServiceError.CommitUnknown => "commit_unknown",
+    ServiceError.Stopped => "stopped",
+  };
+}
+
+fn outcome_int(r: Result<Int, ServiceError>) -> String
+  intent "投稿 ID の結果を、成功なら ok、失敗ならエラーの名前にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(_) => "ok",
+    Err(e) => tag(&e),
+  };
+}
+
+fn outcome_bool(r: Result<Bool, ServiceError>) -> String
+  intent "真偽の結果を、成功なら ok、失敗ならエラーの名前にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(_) => "ok",
+    Err(e) => tag(&e),
+  };
+}
+
+fn id_of(r: Result<Int, ServiceError>) -> Int
+  intent "成功なら投稿 ID、失敗なら -1"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(id) => id,
+    Err(_) => -1,
+  };
+}
+
+fn sub_of(byte: Int) -> Bytes
+  intent "試験用の 16 バイトの利用者 ID"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < 16 {
+    out.push(byte);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn rm_tree(dir: &String)
+  intent "試験ディレクトリの通常ファイルとディレクトリ自体を消す"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut names = List.new();
+  match fs.open_dir(&Path.new(&dir)) {
+    Err(_) => {
+      return;
+    }
+    Ok(d) => {
+      match d.read_entries(64) {
+        Err(_) => {}
+        Ok(entries) => {
+          let mut i = 0;
+          while i < entries.len() {
+            match entries.get(i) {
+              None => {}
+              Some(e) => {
+                names.push(e.name());
+              }
+            }
+            i = i + 1;
+          }
+        }
+      }
+      let _ = d.close();
+    }
+  }
+  let mut k = 0;
+  while k < names.len() {
+    match names.get(k) {
+      None => {}
+      Some(n) => {
+        let mut path = dir.as_bytes();
+        path.push(47);
+        path.extend(&n.as_bytes());
+        let _ = fs.remove_file(&Path.new(&path.to_string_utf8().unwrap_or("")));
+      }
+    }
+    k = k + 1;
+  }
+  let _ = fs.remove_dir(&Path.new(&dir));
+}
+
+fn test_service(dir: &String) -> Result<Int, Int>
+  intent "プロフィール・投稿・権限・冪等・頻度制限・墓標・再起動後の復旧を、投稿サービスの境界で検査する"
+  requires none
+  ensures none
+  effects console, fs, random
+{
+  let mut failures = 0;
+  let alice = sub_of(1);
+  let bob = sub_of(2);
+  let op = sub_of(9);
+  let mut operators = List.new();
+  operators.push(op.clone());
+  let mut svc = match open_service(dir.clone(), operators.clone(), 3, 3600) {
+    Ok(s) => Ok(s),
+    Err(_) => Err(101),
+  }?;
+
+  // プロフィールがなければ投稿できない。
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"o0", &"hi", 1000)) == "forbidden", "post without profile is forbidden");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &sub_of(0), &"o0", &"hi", 1000)) == "forbidden", "unknown subject cannot post");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &Bytes.new(), &"o0", &"hi", 1000)) == "unauthenticated", "malformed subject is unauthenticated");
+
+  // プロフィール: 作成・取得・一意のハンドル・表示名・更新。
+  failures = failures + expect(match create_profile(&mut svc, &alice, &"alice", &"Alice", 1000) {
+    Ok(p) => p.handle == "alice" && p.display_name == "Alice",
+    Err(_) => false,
+  }, "create profile");
+  failures = failures + expect(match create_profile(&mut svc, &bob, &"alice", &"Bob", 1001) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "handle_taken",
+  }, "duplicate handle is rejected");
+  failures = failures + expect(match create_profile(&mut svc, &alice, &"alice2", &"Alice", 1001) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "profile_exists",
+  }, "second profile for one subject is rejected");
+  failures = failures + expect(match create_profile(&mut svc, &bob, &"B", &"Bob", 1001) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "invalid",
+  }, "invalid handle is rejected");
+  failures = failures + expect(match create_profile(&mut svc, &bob, &"bob", &"Bob", 1002) {
+    Ok(p) => p.subject != 0,
+    Err(_) => false,
+  }, "create second profile");
+  failures = failures + expect(match update_profile(&mut svc, &alice, &Some("bob"), &None, 1003) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "handle_taken",
+  }, "update to a taken handle is rejected");
+  failures = failures + expect(match update_profile(&mut svc, &alice, &None, &Some("Alice Liddell"), 1004) {
+    Ok(p) => p.display_name == "Alice Liddell" && p.handle == "alice",
+    Err(_) => false,
+  }, "update display name");
+  failures = failures + expect(match get_profile_by_handle(&mut svc, &"bob") {
+    Ok(p) => p.sub == bob,
+    Err(_) => false,
+  }, "get profile by handle");
+  failures = failures + expect(match get_profile(&mut svc, &sub_of(7)) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "notfound",
+  }, "missing profile is not found");
+
+  // 運用者も契約上は正の主体番号が要る（プロフィールを持つ利用者から選ぶ）。
+  failures = failures + expect(match create_profile(&mut svc, &op, &"ops", &"Operator", 1005) {
+    Ok(_) => true,
+    Err(_) => false,
+  }, "create operator profile");
+
+  // 投稿: 作成・取得・冪等・競合。
+  let p1 = id_of(create_post(&mut svc, &alice, &"op1", &"hello world", 2000));
+  failures = failures + expect(p1 > 0, "authenticated create");
+  failures = failures + expect(id_of(create_post(&mut svc, &alice, &"op1", &"hello world", 2001)) == p1, "same operation id replays the same post");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"op1", &"other body", 2002)) == "conflict", "same operation id with another body conflicts");
+  failures = failures + expect(id_of(create_post(&mut svc, &bob, &"op1", &"bob says hi", 2003)) != p1, "operation ids are per subject");
+  failures = failures + expect(match get_post_public(&svc, p1) {
+    Ok(v) => v.body == "hello world" && !v.is_tombstone,
+    Err(_) => false,
+  }, "get post");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"op_empty", &"", 2004)) == "invalid", "empty body is invalid");
+
+  // 頻度制限（上限 3 回 / 3600 秒）。同じ操作 ID の再送は数えない。窓が明ければ再開する。
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"op2", &"second", 2010)) == "ok", "second post within limit");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"op3", &"third", 2011)) == "ok", "third post within limit");
+  let limited = create_post(&mut svc, &alice, &"op4", &"fourth", 2012);
+  failures = failures + expect(match limited {
+    Ok(_) => false,
+    Err(e) => http_status(&e) == 429 && tag(&e) == "rate_limited",
+  }, "over the limit returns 429");
+  failures = failures + expect(id_of(create_post(&mut svc, &alice, &"op1", &"hello world", 2013)) == p1, "replay is not rate limited");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &bob, &"op2", &"bob again", 2014)) == "ok", "other subjects are limited separately");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &alice, &"op4", &"fourth", 2000 + 3601)) == "ok", "window reopens");
+
+  // 権限: 他人は消せない。運用者でも通常の削除はできない。投稿者本人は消せる。
+  let p2 = id_of(create_post(&mut svc, &bob, &"op9", &"bob keeps", 9000));
+  failures = failures + expect(p2 > 0, "bob posts");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut svc, &alice, p2, 9001)) == "forbidden", "a non-author cannot delete");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut svc, &op, p2, 9001)) == "forbidden", "an operator cannot use the author path");
+  failures = failures + expect(outcome_bool(force_delete(&mut svc, &alice, p2, DeleteReason.Spam, 9002)) == "forbidden", "a non-operator cannot force delete");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut svc, &alice, p1, 9003)) == "ok", "the author deletes");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut svc, &alice, p1, 9004)) == "forbidden", "a second delete is refused");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut svc, &alice, 123456, 9004)) == "notfound", "unknown post is not found");
+
+  // 墓標: 本文は消え、メタデータは残る。
+  failures = failures + expect(match get_post_public(&svc, p1) {
+    Ok(v) => v.is_tombstone && v.body == "" && v.created_at == 2000 && v.id == p1,
+    Err(_) => false,
+  }, "tombstone erases the body and keeps metadata");
+  failures = failures + expect(id_of(create_post(&mut svc, &alice, &"op1", &"hello world", 9005)) == p1, "a deleted post's operation id still replays");
+
+  // 運用者: 強制削除は監査に残り、停止された主体は投稿できない。
+  failures = failures + expect(outcome_bool(force_delete(&mut svc, &op, p2, DeleteReason.Spam, 9010)) == "ok", "operator force deletes");
+  failures = failures + expect(match get_post_public(&svc, p2) {
+    Ok(v) => v.is_tombstone && v.body == "",
+    Err(_) => false,
+  }, "force deleted post is a tombstone");
+  failures = failures + expect(outcome_bool(suspend(&mut svc, &alice, &bob, "x", 9011)) == "forbidden", "a non-operator cannot suspend");
+  failures = failures + expect(outcome_bool(suspend(&mut svc, &op, &bob, "abuse", 9012)) == "ok", "operator suspends");
+  failures = failures + expect(outcome_bool(suspend(&mut svc, &op, &bob, "abuse again", 9012)) == "ok", "suspending twice is a no-op");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &bob, &"op10", &"after", 9013)) == "forbidden", "a suspended subject cannot post and the service keeps running");
+
+  // 再起動: 保存した投稿・プロフィール・墓標・権限の判定が変わらない。
+  failures = failures + expect(close_service(svc).is_ok(), "close service");
+  let mut again = match open_service(dir.clone(), operators.clone(), 3, 3600) {
+    Ok(s) => Ok(s),
+    Err(_) => Err(102),
+  }?;
+  failures = failures + expect(match get_post_public(&again, p1) {
+    Ok(v) => v.is_tombstone && v.body == "" && v.created_at == 2000,
+    Err(_) => false,
+  }, "tombstone survives restart");
+  failures = failures + expect(match get_post_public(&again, p2) {
+    Ok(v) => v.is_tombstone,
+    Err(_) => false,
+  }, "force deleted tombstone survives restart");
+  failures = failures + expect(match get_profile_by_handle(&mut again, &"alice") {
+    Ok(p) => p.sub == alice && p.display_name == "Alice Liddell",
+    Err(_) => false,
+  }, "profile survives restart");
+  failures = failures + expect(match create_profile(&mut again, &sub_of(3), &"bob", &"X", 10000) {
+    Ok(_) => false,
+    Err(e) => tag(&e) == "handle_taken",
+  }, "handle uniqueness survives restart");
+  failures = failures + expect(id_of(create_post(&mut again, &alice, &"op2", &"second", 10001)) > 0, "operation id replays after restart");
+  failures = failures + expect(outcome_int(create_post(&mut again, &alice, &"op2", &"changed", 10002)) == "conflict", "operation id conflict survives restart");
+  failures = failures + expect(outcome_int(create_post(&mut again, &bob, &"op11", &"still suspended", 10003)) == "forbidden", "suspension survives restart");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut again, &bob, p2, 10004)) == "forbidden", "a deleted post stays undeletable after restart");
+  failures = failures + expect(outcome_bool(force_delete(&mut again, &alice, p2, DeleteReason.Spam, 10005)) == "forbidden", "permission judgment is unchanged after restart");
+  let p3 = id_of(create_post(&mut again, &alice, &"op12", &"after restart", 10006));
+  failures = failures + expect(p3 > 0 && p3 != p1 && p3 != p2, "new posts get fresh ids after restart");
+  failures = failures + expect(outcome_bool(delete_own_post(&mut again, &alice, p3, 10007)) == "ok", "the author deletes after restart");
+  failures = failures + expect(close_service(again).is_ok(), "close service again");
+  return Ok(failures);
+}
+
+fn test_auth(users_dir: &String, sessions_dir: &String, service_dir: &String) -> Result<Int, Int>
+  intent "rune-auth のセッションで認証した主体だけが投稿でき、再起動後も同じ主体として扱われることを検査する"
+  requires none
+  ensures none
+  effects console, fs, random, task.suspend
+{
+  let mut failures = 0;
+  let mut auth = match open_auth(users_dir.clone(), sessions_dir.clone(), 4096) {
+    Ok(a) => Ok(a),
+    Err(_) => Err(103),
+  }?;
+  let user = match sign_up(&mut auth, &"alice".as_bytes(), &Secret.from_bytes("correct horse battery".as_bytes()), 1000) {
+    Ok(id) => Ok(id),
+    Err(_) => Err(104),
+  }?;
+  failures = failures + expect(sign_up(&mut auth, &"alice".as_bytes(), &Secret.from_bytes("another password".as_bytes()), 1001).is_err(), "duplicate user name is rejected");
+  let token = match start_session(&mut auth, &user, 1000, 300) {
+    Ok(t) => Ok(t),
+    Err(_) => Err(105),
+  }?;
+  let short = match start_session(&mut auth, &user, 1001, 300) {
+    Ok(t) => Ok(t),
+    Err(_) => Err(120),
+  }?;
+  failures = failures + expect(authenticate(&mut auth, &token, 1100) == Some(user.clone()), "valid session authenticates");
+  failures = failures + expect(authenticate(&mut auth, &short, 1200).is_some(), "second session is valid too");
+  failures = failures + expect(authenticate(&mut auth, &Secret.from_bytes(sub_of(4)), 1200).is_none(), "unknown session is refused");
+
+  // 認証した主体だけを投稿サービスへ渡す。
+  let mut svc = match open_service(service_dir.clone(), List.new(), 30, 3600) {
+    Ok(s) => Ok(s),
+    Err(_) => Err(106),
+  }?;
+  match authenticate(&mut auth, &token, 1299) {
+    Some(sub) => {
+      failures = failures + expect(match create_profile(&mut svc, &sub, &"alice", &"Alice", 1299) {
+        Ok(_) => true,
+        Err(_) => false,
+      }, "profile for the authenticated subject");
+      failures = failures + expect(outcome_int(create_post(&mut svc, &sub, &"a1", &"from a session", 1299)) == "ok", "authenticated create");
+    }
+    None => {
+      failures = failures + expect(false, "authenticate before use");
+    }
+  }
+  failures = failures + expect(close_service(svc).is_ok(), "close service (auth)");
+  failures = failures + expect(close_auth(auth), "close auth");
+
+  // 再起動後も、同じセッションは同じ主体で、投稿は保存されている。
+  let mut auth2 = match open_auth(users_dir.clone(), sessions_dir.clone(), 4096) {
+    Ok(a) => Ok(a),
+    Err(_) => Err(107),
+  }?;
+  failures = failures + expect(authenticate(&mut auth2, &short, 1299) == Some(user.clone()), "session survives restart");
+  failures = failures + expect(authenticate(&mut auth2, &token, 1300).is_none(), "expiry holds after restart");
+  failures = failures + expect(authenticate(&mut auth2, &short, 1301).is_none(), "an expired session is refused");
+  let mut svc2 = match open_service(service_dir.clone(), List.new(), 30, 3600) {
+    Ok(s) => Ok(s),
+    Err(_) => Err(108),
+  }?;
+  failures = failures + expect(match get_profile(&mut svc2, &user) {
+    Ok(p) => p.handle == "alice",
+    Err(_) => false,
+  }, "profile of the authenticated subject survives restart");
+  failures = failures + expect(close_service(svc2).is_ok(), "close service (auth 2)");
+  failures = failures + expect(close_auth(auth2), "close auth 2");
+  return Ok(failures);
+}
+
+pub fn main() -> Int
+  intent "段 2 の試験を実行し、失敗した検査の数を返す（0 なら全て成功）"
+  requires none
+  ensures none
+  effects console, fs, random, task.suspend
+{
+  let svc_dir = "/tmp/agora_post_stage2_svc";
+  let auth_svc_dir = "/tmp/agora_post_stage2_authsvc";
+  let users_dir = "/tmp/agora_post_stage2_users";
+  let sessions_dir = "/tmp/agora_post_stage2_sessions";
+  rm_tree(&svc_dir);
+  rm_tree(&auth_svc_dir);
+  rm_tree(&users_dir);
+  rm_tree(&sessions_dir);
+  let first = match test_service(&svc_dir) {
+    Ok(n) => n,
+    Err(code) => code,
+  };
+  let second = match test_auth(&users_dir, &sessions_dir, &auth_svc_dir) {
+    Ok(n) => n,
+    Err(code) => code,
+  };
+  let failures = first + second;
+  rm_tree(&svc_dir);
+  rm_tree(&auth_svc_dir);
+  rm_tree(&users_dir);
+  rm_tree(&sessions_dir);
+  if failures == 0 {
+    console.log(&"stage2 ok");
+  }
+  return failures;
+}

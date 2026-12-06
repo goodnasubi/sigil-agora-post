@@ -1,0 +1,123 @@
+module agora_auth
+  targets server
+  trust none
+
+use rune_sessions.PendingLogouts;
+use rune_sessions.new_pending_logouts;
+use rune_sessions_persistent.issue_session;
+use rune_sessions_persistent.validate_session;
+use rune_users.UserStore;
+use rune_users.close_users;
+use rune_users.lookup_user_by_id;
+use rune_users.open_users;
+use rune_users.register_user;
+use stash.persistent.PersistentStore;
+use stash.persistent.close_persistent;
+use stash.persistent.open_persistent;
+
+// 段 2 の認証層。rune-auth の利用者表（sigil-db）と永続セッション（stash-kv）を
+// そのまま使い、セッションの秘密値から利用者 ID（= 投稿サービスの sub）を返す。
+// 認証できない要求は、投稿サービスに渡す前にここで落とす。
+
+pub struct Auth {
+  users: UserStore,
+  sessions: PersistentStore,
+  pending: PendingLogouts,
+}
+
+pub fn sessions_db_id() -> Bytes
+  intent "セッション KV の sigil-db の識別子（16 バイト。利用者表・投稿の表とは別）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut id = Bytes.new();
+  let mut i = 0;
+  while i < 16 {
+    id.push(90);
+    i = i + 1;
+  }
+  return id;
+}
+
+pub fn open_auth(users_dir: String, sessions_dir: String, iterations: Int) -> Result<Auth, Bool>
+  intent "利用者表とセッション KV を開く（復旧は各 sigil-db が行う）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match open_users(users_dir, iterations) {
+    Ok(users) => finish_open(users, sessions_dir),
+    Err(_) => Err(false),
+  };
+}
+
+fn finish_open(users: UserStore, sessions_dir: String) -> Result<Auth, Bool>
+  intent "利用者表が開けた後で、セッション KV を開く。開けなければ利用者表を閉じて失敗にする"
+  requires none
+  ensures none
+  effects fs
+{
+  match open_persistent(sessions_dir, sessions_db_id(), true) {
+    Ok(sessions) => {
+      return Ok(Auth { users: users, sessions: sessions, pending: new_pending_logouts() });
+    }
+    Err(_) => {
+      let _ = close_users(users);
+      return Err(false);
+    }
+  }
+}
+
+pub fn close_auth(auth: Auth) -> Bool
+  intent "利用者表とセッション KV を閉じる。どちらかが失敗しても残りは閉じる"
+  requires none
+  ensures none
+  effects fs
+{
+  let a = close_users(auth.users).is_ok();
+  let b = close_persistent(auth.sessions).is_ok();
+  return a && b;
+}
+
+pub fn sign_up(auth: &mut Auth, username: &Bytes, password: &Secret, now: Int) -> Result<Bytes, Bool>
+  intent "利用者を登録し、利用者 ID を返す（招待制の判断は呼び出し側。ここは名前の一意性だけ）"
+  requires none
+  ensures none
+  effects fs, random, task.suspend
+{
+  return match register_user(&mut auth.users, &username, &password, now) {
+    Ok(id) => Ok(id),
+    Err(_) => Err(false),
+  };
+}
+
+pub fn start_session(auth: &mut Auth, user_id: &Bytes, now: Int, lifetime: Int) -> Result<Secret, Bool>
+  intent "利用者の現世代でセッションを発行する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut generation = 0;
+  match lookup_user_by_id(&mut auth.users, &user_id) {
+    Ok(Some(row)) => {
+      generation = row.row_generation;
+    }
+    _ => {
+      return Err(false);
+    }
+  }
+  return match issue_session(&mut auth.sessions, &user_id, generation, lifetime, move || Some(now)) {
+    Ok(token) => Ok(token),
+    Err(_) => Err(false),
+  };
+}
+
+pub fn authenticate(auth: &mut Auth, token: &Secret, now: Int) -> Option<Bytes>
+  intent "セッションの秘密値から利用者 ID を返す。期限切れ・失効・無効化・未知の値は None"
+  requires none
+  ensures none
+  effects fs
+{
+  return validate_session(&mut auth.sessions, &mut auth.users, &auth.pending, &token, move || Some(now));
+}
