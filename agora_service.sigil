@@ -1,0 +1,1447 @@
+module agora_service
+  targets server
+  trust none
+
+use contract.ActionError;
+use contract.AuditLog;
+use contract.DeleteReason;
+use contract.IdempotencyRecord;
+use contract.Post;
+use contract.PostState;
+use contract.PostView;
+use contract.Principal;
+use contract.Store;
+use contract.anonymous;
+use contract.body_char_count;
+use contract.clock_snapshot;
+use contract.create_post_text;
+use contract.delete_post;
+use contract.force_delete_post;
+use contract.get_post;
+use contract.new_store;
+use contract.normalize_body;
+use contract.principal;
+use contract.restore_audit;
+use contract.restore_operation;
+use contract.restore_post;
+use contract.suspend_account;
+use db.database.Database;
+use db.database.Tx;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.error.DbError;
+use db.error.error_kind_name;
+use db.relation.ScanOrder;
+use db.relation.column;
+use db.relation.rel_create_index;
+use db.relation.rel_create_table;
+use db.relation.rel_get;
+use db.relation.rel_insert;
+use db.relation.rel_replace;
+use db.relation.rel_scan;
+use db.relation.rel_scan_index;
+use db.relation.rel_table_exists;
+use db.types.Value;
+use db.types.tag_bytes;
+use db.types.tag_int;
+use db.types.tag_str;
+
+// ADR 0082 実装段 2: 投稿とプロフィール。
+//
+// 段 1 の契約（contract.sigil）を判定の核として使い、実部品へ接続する。
+//   - 保存: sigil-db 核の型付き関係 API とトランザクション API だけを使う。1 回の操作は直列トランザクション 1 つで、
+//     成功は WAL の同期の後にだけ返す。成否が不明になった（または保存に失敗した）店は止まり、閉じて開き直すまで何も受けない。
+//   - 認証: rune-auth の主体（16 バイトの利用者 ID）を受け取る。セッションの検証は agora_auth.sigil が行う。
+//   - 判定: 契約の関数（本文の正規化・操作 ID の冪等・墓標・投稿者本人／運用者の権限）をそのまま呼ぶ。
+//     契約の `Store` は起動時に表から組み立て直し、成功した更新だけを表へ書き出す（書き込みの後ろ盾は表）。
+// 主体の対応: 契約の主体は正の `Int`、rune-auth の主体は 16 バイトの利用者 ID。プロフィールの表がこの対応を持つ。
+// 段 2 の範囲: 返信（親投稿）は段 4、フォロー・ブロック・反応・通知は段 3〜5 のため、この段では受け付けない。
+
+pub enum ServiceError {
+  Unauthenticated,
+  Forbidden,
+  InvalidInput,
+  Conflict,
+  NotFound,
+  HandleTaken,
+  ProfileExists,
+  RateLimited(Int),
+  EntropyUnavailable,
+  Db(String),
+  CommitUnknown,
+  Stopped,
+}
+
+pub struct Profile {
+  sub: Bytes,
+  subject: Int,
+  handle: String,
+  display_name: String,
+  created: Int,
+  updated: Int,
+}
+
+pub struct RateEntry {
+  subject: Int,
+  window_start: Int,
+  count: Int,
+}
+
+pub struct Service {
+  database: Database,
+  stopped: Bool,
+  store: Store,
+  operators: List<Bytes>,
+  next_subject: Int,
+  post_limit: Int,
+  post_window: Int,
+  post_hits: List<RateEntry>,
+}
+
+pub fn profiles_table() -> String
+  intent "プロフィール表の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "profiles";
+}
+
+pub fn posts_table() -> String
+  intent "投稿表の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "posts";
+}
+
+fn idempotency_table() -> String
+  intent "操作 ID の表の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "post_operations";
+}
+
+fn suspensions_table() -> String
+  intent "投稿停止の表の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "suspensions";
+}
+
+fn audit_table() -> String
+  intent "運用者の監査ログの表の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "audit_logs";
+}
+
+fn handle_index() -> String
+  intent "ハンドルの一意索引の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "profiles_handle";
+}
+
+fn subject_index() -> String
+  intent "契約の主体番号の一意索引の名前"
+  requires none
+  ensures none
+  effects none
+{
+  return "profiles_subject";
+}
+
+pub fn default_post_limit() -> Int
+  intent "主体ごとの投稿の上限（初期値。ADR 0082 決定 1 に従い、段 2〜4 の実測で見直す）"
+  requires none
+  ensures none
+  effects none
+{
+  return 30;
+}
+
+pub fn default_post_window() -> Int
+  intent "投稿の頻度制限の窓（秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 3600;
+}
+
+pub fn service_db_id() -> Bytes
+  intent "投稿・プロフィールのデータベース識別子。核は開くたびに保存済みの識別子と照合するので、固定値（ラベルの SHA-256 の先頭 16 バイト）にする"
+  requires none
+  ensures none
+  effects none
+{
+  return sha256(&"sigil-agora-post/posts/v1".as_bytes()).slice(0, 16).unwrap_or(Bytes.new());
+}
+
+pub fn http_status(error: &ServiceError) -> Int
+  intent "エラーを HTTP の状態へ写す（権限の有無・存在の出し分けは契約どおり一様。頻度制限は 429）"
+  requires none
+  ensures none
+  effects none
+{
+  return match error {
+    ServiceError.Unauthenticated => 401,
+    ServiceError.Forbidden => 403,
+    ServiceError.InvalidInput => 400,
+    ServiceError.Conflict => 409,
+    ServiceError.NotFound => 404,
+    ServiceError.HandleTaken => 409,
+    ServiceError.ProfileExists => 409,
+    ServiceError.RateLimited(_) => 429,
+    ServiceError.EntropyUnavailable => 503,
+    ServiceError.Db(_) => 503,
+    ServiceError.CommitUnknown => 503,
+    ServiceError.Stopped => 503,
+  };
+}
+
+fn map_db_error(service: &mut Service, error: &DbError) -> ServiceError
+  intent "核のエラーを翻訳する。成否不明の確定は店を止める"
+  requires none
+  ensures none
+  effects none
+{
+  let mut mapped = ServiceError.Db(error_kind_name(&error));
+  match error {
+    DbError.CommitUnknown(_) => {
+      service.stopped = true;
+      mapped = ServiceError.CommitUnknown;
+    }
+    DbError.UniqueViolation(_) => {
+      mapped = ServiceError.HandleTaken;
+    }
+    _ => {}
+  }
+  return mapped;
+}
+
+fn abandon(service: &mut Service, tx: &mut Tx, error: &DbError) -> ServiceError
+  intent "失敗した操作のトランザクションを戻して、エラーを翻訳する"
+  requires none
+  ensures none
+  effects none
+{
+  let mapped = map_db_error(&mut service, &error);
+  if !service.stopped {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+  }
+  return mapped;
+}
+
+fn begin(service: &mut Service) -> Result<Tx, ServiceError>
+  intent "1 回の操作の直列トランザクションを始める"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  return match begin_tx(&mut service.database) {
+    Ok(t) => Ok(t),
+    Err(e) => Err(map_db_error(&mut service, &e)),
+  };
+}
+
+fn commit(service: &mut Service, tx: &mut Tx) -> Result<Bool, ServiceError>
+  intent "コミットする。成功は核が WAL を同期した後にだけ返る。失敗した店は、メモリの契約の状態が表と食い違うので止める"
+  requires none
+  ensures none
+  effects fs
+{
+  match tx_commit(&mut tx, &mut service.database) {
+    Ok(_) => {
+      return Ok(true);
+    }
+    Err(e) => {
+      let mapped = map_db_error(&mut service, &e);
+      if !service.stopped {
+        let _ = tx_rollback(&mut tx, &mut service.database);
+      }
+      service.stopped = true;
+      return Err(mapped);
+    }
+  }
+}
+
+fn stop_after_failure(service: &mut Service, tx: &mut Tx, error: &DbError) -> ServiceError
+  intent "更新の書き出しに失敗したとき、トランザクションを戻して店を止める（契約の状態だけが先に進んでいるため）"
+  requires none
+  ensures none
+  effects none
+{
+  let mapped = abandon(&mut service, &mut tx, &error);
+  service.stopped = true;
+  return mapped;
+}
+
+// --- 列の読み書き ---
+
+fn int_column(row: &List<Value>, index: Int) -> Int
+  intent "行の整数の列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.IntVal(n)) => n + 0,
+    _ => -1,
+  };
+}
+
+fn str_column(row: &List<Value>, index: Int) -> String
+  intent "行の文字列の列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.StrVal(s)) => s.clone(),
+    _ => "",
+  };
+}
+
+fn byte_column(row: &List<Value>, index: Int) -> Bytes
+  intent "行のバイト列の列を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.BytesVal(b)) => b.clone(),
+    _ => Bytes.new(),
+  };
+}
+
+fn state_code(value: &PostState) -> Int
+  intent "投稿の状態を保存する数値にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    PostState.Published => 0,
+    PostState.Deleted => 1,
+  };
+}
+
+fn state_from(code: Int) -> PostState
+  intent "保存した数値から投稿の状態を戻す"
+  requires none
+  ensures none
+  effects none
+{
+  if code == 1 {
+    return PostState.Deleted;
+  }
+  return PostState.Published;
+}
+
+fn reason_code(reason: &DeleteReason) -> Int
+  intent "削除の理由を保存する数値にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match reason {
+    DeleteReason.NotDeleted => 0,
+    DeleteReason.AuthorDeleted => 1,
+    DeleteReason.PolicyViolation => 2,
+    DeleteReason.Spam => 3,
+    DeleteReason.Abuse => 4,
+  };
+}
+
+fn reason_from(code: Int) -> DeleteReason
+  intent "保存した数値から削除の理由を戻す"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => DeleteReason.AuthorDeleted,
+    2 => DeleteReason.PolicyViolation,
+    3 => DeleteReason.Spam,
+    4 => DeleteReason.Abuse,
+    _ => DeleteReason.NotDeleted,
+  };
+}
+
+fn post_row(post: &Post) -> List<Value>
+  intent "投稿を表の列の順に並べた行にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(post.id));
+  row.push(Value.IntVal(post.author));
+  row.push(Value.StrVal(post.body.clone()));
+  row.push(Value.IntVal(state_code(&post.state)));
+  row.push(Value.IntVal(post.created_at));
+  row.push(Value.IntVal(post.deleted_at));
+  row.push(Value.IntVal(reason_code(&post.delete_reason)));
+  row.push(Value.IntVal(post.parent_id));
+  row.push(Value.IntVal(post.root_id));
+  row.push(Value.IntVal(post.attachment_count));
+  row.push(Value.IntVal(post.like_count));
+  return row;
+}
+
+fn post_from_row(row: &List<Value>) -> Post
+  intent "保存された行を契約の投稿にする"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_post(int_column(&row, 0), int_column(&row, 1), str_column(&row, 2), state_from(int_column(&row, 3)), int_column(&row, 4), int_column(&row, 5), reason_from(int_column(&row, 6)), int_column(&row, 7), int_column(&row, 8), int_column(&row, 9), int_column(&row, 10));
+}
+
+fn operation_key(subject: Int, operation_id: &String) -> Bytes
+  intent "操作 ID の表の主キー（主体の 8 バイト（大端）と操作 ID）。主体ごとに操作 ID を分ける"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = Bytes.new();
+  let mut shift = 56;
+  while shift >= 0 {
+    key.push(subject / pow2(shift) % 256);
+    shift = shift - 8;
+  }
+  key.extend(&operation_id.as_bytes());
+  return key;
+}
+
+fn pow2(n: Int) -> Int
+  intent "2 の n 乗（0 以上 62 以下の n）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = 1;
+  let mut i = 0;
+  while i < n && i < 62 {
+    out = out * 2;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn operation_row(record: &IdempotencyRecord) -> List<Value>
+  intent "操作 ID の記録を表の行にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(operation_key(record.actor, &record.operation_id)));
+  row.push(Value.IntVal(record.actor));
+  row.push(Value.StrVal(record.operation_id.clone()));
+  row.push(Value.IntVal(record.digest_a));
+  row.push(Value.IntVal(record.digest_b));
+  row.push(Value.IntVal(record.body_len));
+  row.push(Value.IntVal(record.parent_id));
+  row.push(Value.IntVal(record.attachment_count));
+  row.push(Value.IntVal(record.post_id));
+  return row;
+}
+
+fn operation_from_row(row: &List<Value>) -> IdempotencyRecord
+  intent "保存された行を契約の操作 ID の記録にする"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_operation(int_column(&row, 1), str_column(&row, 2), int_column(&row, 3), int_column(&row, 4), int_column(&row, 5), int_column(&row, 6), int_column(&row, 7), int_column(&row, 8));
+}
+
+fn audit_row(log: &AuditLog) -> List<Value>
+  intent "監査ログを表の行にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(log.id));
+  row.push(Value.IntVal(log.operator_subject));
+  row.push(Value.StrVal(log.action.clone()));
+  row.push(Value.IntVal(log.target_id));
+  row.push(Value.StrVal(log.reason.clone()));
+  row.push(Value.IntVal(log.created_at));
+  return row;
+}
+
+fn audit_from_row(row: &List<Value>) -> AuditLog
+  intent "保存された行を契約の監査ログにする"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_audit(int_column(&row, 0), int_column(&row, 1), str_column(&row, 2), int_column(&row, 3), str_column(&row, 4), int_column(&row, 5));
+}
+
+fn profile_row(profile: &Profile) -> List<Value>
+  intent "プロフィールを表の列の順に並べた行にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.BytesVal(profile.sub.clone()));
+  row.push(Value.IntVal(profile.subject));
+  row.push(Value.StrVal(profile.handle.clone()));
+  row.push(Value.StrVal(profile.display_name.clone()));
+  row.push(Value.IntVal(profile.created));
+  row.push(Value.IntVal(profile.updated));
+  return row;
+}
+
+fn profile_from_row(row: &List<Value>) -> Profile
+  intent "保存された行をプロフィールにする"
+  requires none
+  ensures none
+  effects none
+{
+  return Profile { sub: byte_column(&row, 0), subject: int_column(&row, 1), handle: str_column(&row, 2), display_name: str_column(&row, 3), created: int_column(&row, 4), updated: int_column(&row, 5) };
+}
+
+// --- 表の作成と起動時の読み込み ---
+
+fn create_all_tables(service: &mut Service, tx: &mut Tx) -> Result<Bool, ServiceError>
+  intent "新しいディレクトリのときだけ、表と索引を 1 つのトランザクションで作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut profiles = List.new();
+  profiles.push(column("sub", tag_bytes()));
+  profiles.push(column("subject", tag_int()));
+  profiles.push(column("handle", tag_str()));
+  profiles.push(column("display_name", tag_str()));
+  profiles.push(column("created", tag_int()));
+  profiles.push(column("updated", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &profiles_table(), &profiles, &"sub") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &handle_index(), &profiles_table(), &"handle", true) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &subject_index(), &profiles_table(), &"subject", true) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+
+  let mut posts = List.new();
+  posts.push(column("id", tag_int()));
+  posts.push(column("author", tag_int()));
+  posts.push(column("body", tag_str()));
+  posts.push(column("state", tag_int()));
+  posts.push(column("created_at", tag_int()));
+  posts.push(column("deleted_at", tag_int()));
+  posts.push(column("delete_reason", tag_int()));
+  posts.push(column("parent_id", tag_int()));
+  posts.push(column("root_id", tag_int()));
+  posts.push(column("attachment_count", tag_int()));
+  posts.push(column("like_count", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &posts_table(), &posts, &"id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+
+  let mut operations = List.new();
+  operations.push(column("key", tag_bytes()));
+  operations.push(column("actor", tag_int()));
+  operations.push(column("operation_id", tag_str()));
+  operations.push(column("digest_a", tag_int()));
+  operations.push(column("digest_b", tag_int()));
+  operations.push(column("body_len", tag_int()));
+  operations.push(column("parent_id", tag_int()));
+  operations.push(column("attachment_count", tag_int()));
+  operations.push(column("post_id", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &idempotency_table(), &operations, &"key") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+
+  let mut suspensions = List.new();
+  suspensions.push(column("subject", tag_int()));
+  suspensions.push(column("suspended_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &suspensions_table(), &suspensions, &"subject") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+
+  let mut audits = List.new();
+  audits.push(column("id", tag_int()));
+  audits.push(column("operator_subject", tag_int()));
+  audits.push(column("action", tag_str()));
+  audits.push(column("target_id", tag_int()));
+  audits.push(column("reason", tag_str()));
+  audits.push(column("created_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &audit_table(), &audits, &"id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+fn scan_all(service: &mut Service, tx: &mut Tx, table: &String) -> Result<List<List<Value>>, ServiceError>
+  intent "表の全行を主キーの昇順で読む（起動時の読み込み用）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_scan(&service.database, &mut tx, &table, &None, &None, &ScanOrder.Asc, -1) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+}
+
+fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "表から契約の Store を組み立て直す。投稿・操作 ID・停止・監査ログと、次の主体番号と監査番号を復元する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let post_rows = scan_all(&mut service, &mut tx, &posts_table())?;
+  let operation_rows = scan_all(&mut service, &mut tx, &idempotency_table())?;
+  let suspension_rows = scan_all(&mut service, &mut tx, &suspensions_table())?;
+  let audit_rows = scan_all(&mut service, &mut tx, &audit_table())?;
+  let profile_rows = scan_all(&mut service, &mut tx, &profiles_table())?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+
+  let mut store = new_store();
+  let mut i = 0;
+  while i < post_rows.len() {
+    match post_rows.get(i) {
+      Some(row) => {
+        store.posts.push(post_from_row(&row));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut j = 0;
+  while j < operation_rows.len() {
+    match operation_rows.get(j) {
+      Some(row) => {
+        store.idempotency_records.push(operation_from_row(&row));
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  let mut k = 0;
+  while k < suspension_rows.len() {
+    match suspension_rows.get(k) {
+      Some(row) => {
+        store.suspended_subjects.push(int_column(&row, 0));
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  let mut next_audit = 1;
+  let mut m = 0;
+  while m < audit_rows.len() {
+    match audit_rows.get(m) {
+      Some(row) => {
+        let log = audit_from_row(&row);
+        if log.id >= next_audit {
+          next_audit = log.id + 1;
+        }
+        store.audit_logs.push(log);
+      }
+      None => {}
+    }
+    m = m + 1;
+  }
+  store.next_audit_id = next_audit;
+  let mut next_subject = 1;
+  let mut p = 0;
+  while p < profile_rows.len() {
+    match profile_rows.get(p) {
+      Some(row) => {
+        let subject = int_column(&row, 1);
+        if subject >= next_subject {
+          next_subject = subject + 1;
+        }
+      }
+      None => {}
+    }
+    p = p + 1;
+  }
+  service.store = store;
+  service.next_subject = next_subject;
+  return Ok(true);
+}
+
+pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_window: Int) -> Result<Service, ServiceError>
+  intent "核を開いて排他ロックと復旧を済ませ、新しいディレクトリなら表を作り、保存済みの投稿・プロフィールを読み込む。operators は運用者の主体（利用者 ID）"
+  requires none
+  ensures none
+  effects fs
+{
+  if post_limit < 1 || post_window < 1 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let opened = match open_database(dir, service_db_id()) {
+    Ok(d) => Ok(d),
+    Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
+  };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new() };
+  let mut tx = begin(&mut service)?;
+  let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
+    Ok(f) => Ok(f),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+  if found? {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+  } else {
+    create_all_tables(&mut service, &mut tx)?;
+  }
+  load_state(&mut service)?;
+  return Ok(service);
+}
+
+pub fn close_service(service: Service) -> Result<Bool, ServiceError>
+  intent "核の排他ロックを手放す"
+  requires none
+  ensures none
+  effects fs
+{
+  match close_database(service.database) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(ServiceError.Db(error_kind_name(&e)));
+    }
+  }
+  return Ok(true);
+}
+
+pub fn is_stopped(service: &Service) -> Bool
+  intent "保存の成否が不明になった（または書き出しに失敗した）後か。閉じて開き直すことだけが復旧になる"
+  requires none
+  ensures none
+  effects none
+{
+  return service.stopped;
+}
+
+// --- プロフィール ---
+
+fn valid_handle(handle: &String) -> Bool
+  intent "ハンドルが 3〜30 バイトの [a-z0-9_] か検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = handle.as_bytes();
+  if bytes.byte_len() < 3 || bytes.byte_len() > 30 {
+    return false;
+  }
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    let c = bytes.get(i).unwrap_or(0);
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn normalize_display_name(text: &String) -> Option<String>
+  intent "表示名を NFC に正規化して検査する（空・制御文字・改行・タブ・50 文字超は不可）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut normalized = "";
+  match normalize_body(&text, false) {
+    Ok(s) => {
+      normalized = s;
+    }
+    Err(_) => {
+      return None;
+    }
+  }
+  if body_char_count(&normalized) > 50 {
+    return None;
+  }
+  let bytes = normalized.as_bytes();
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    let c = bytes.get(i).unwrap_or(0);
+    if c == 10 || c == 9 {
+      return None;
+    }
+    i = i + 1;
+  }
+  return Some(normalized);
+}
+
+fn read_profile(service: &mut Service, tx: &mut Tx, sub: &Bytes) -> Result<Option<Profile>, ServiceError>
+  intent "主体（利用者 ID）でプロフィールを読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = Value.BytesVal(sub.clone());
+  return match rel_get(&service.database, &mut tx, &profiles_table(), &key) {
+    Ok(found) => match found {
+      Some(row) => Ok(Some(profile_from_row(&row))),
+      None => Ok(None),
+    },
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+}
+
+pub fn get_profile(service: &mut Service, sub: &Bytes) -> Result<Profile, ServiceError>
+  intent "主体のプロフィールを返す（公開情報）。無ければ NotFound"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let found = read_profile(&mut service, &mut tx, &sub)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return match found {
+    Some(p) => Ok(p),
+    None => Err(ServiceError.NotFound),
+  };
+}
+
+pub fn get_profile_by_handle(service: &mut Service, handle: &String) -> Result<Profile, ServiceError>
+  intent "ハンドルでプロフィールを返す（公開情報）。無ければ NotFound"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_handle(&handle) {
+    return Err(ServiceError.NotFound);
+  }
+  let mut tx = begin(&mut service)?;
+  let bound = Some(Value.StrVal(handle.clone()));
+  let scanned = rel_scan_by_handle(&mut service, &mut tx, &bound)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return match scanned.get(0) {
+    Some(row) => Ok(profile_from_row(&row)),
+    None => Err(ServiceError.NotFound),
+  };
+}
+
+fn rel_scan_by_handle(service: &mut Service, tx: &mut Tx, bound: &Option<Value>) -> Result<List<List<Value>>, ServiceError>
+  intent "ハンドルの一意索引で行を探す"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_scan_index(&service.database, &mut tx, &handle_index(), &bound, &bound, &ScanOrder.Asc, 2) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+}
+
+pub fn create_profile(service: &mut Service, sub: &Bytes, handle: &String, display_name: &String, now: Int) -> Result<Profile, ServiceError>
+  intent "認証済みの主体のプロフィールを作る。ハンドルは一意。主体ごとに 1 つだけ。招待は rune-auth への登録（所有者の CLI）で済んでいる前提"
+  requires none
+  ensures none
+  effects fs
+{
+  if sub.byte_len() != 16 || now < 0 || !valid_handle(&handle) {
+    return Err(ServiceError.InvalidInput);
+  }
+  let mut name = "";
+  match normalize_display_name(&display_name) {
+    Some(n) => {
+      name = n;
+    }
+    None => {
+      return Err(ServiceError.InvalidInput);
+    }
+  }
+  let mut tx = begin(&mut service)?;
+  if read_profile(&mut service, &mut tx, &sub)?.is_some() {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Err(ServiceError.ProfileExists);
+  }
+  let profile = Profile { sub: sub.clone(), subject: service.next_subject, handle: handle.clone(), display_name: name, created: now, updated: now };
+  match rel_insert(&service.database, &mut tx, &profiles_table(), &profile_row(&profile)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  commit(&mut service, &mut tx)?;
+  service.next_subject = service.next_subject + 1;
+  return Ok(profile);
+}
+
+pub fn update_profile(service: &mut Service, sub: &Bytes, new_handle: &Option<String>, new_display_name: &Option<String>, now: Int) -> Result<Profile, ServiceError>
+  intent "本人のプロフィールのハンドルと表示名を更新する（None の項目は変えない）。ハンドルの重複は HandleTaken。主体と作成時刻は変えない"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let mut handle_value = None;
+  match new_handle {
+    Some(h) => {
+      if !valid_handle(&h) {
+        return Err(ServiceError.InvalidInput);
+      }
+      handle_value = Some(h.clone());
+    }
+    None => {}
+  }
+  let mut name_value = None;
+  match new_display_name {
+    Some(n) => {
+      match normalize_display_name(&n) {
+        Some(normalized) => {
+          name_value = Some(normalized);
+        }
+        None => {
+          return Err(ServiceError.InvalidInput);
+        }
+      }
+    }
+    None => {}
+  }
+  let mut tx = begin(&mut service)?;
+  let mut current = empty_profile();
+  match read_profile(&mut service, &mut tx, &sub)? {
+    Some(p) => {
+      current = p;
+    }
+    None => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(ServiceError.Forbidden);
+    }
+  }
+  let updated = Profile { sub: current.sub.clone(), subject: current.subject, handle: handle_value.unwrap_or(current.handle.clone()), display_name: name_value.unwrap_or(current.display_name.clone()), created: current.created, updated: now };
+  match rel_replace(&service.database, &mut tx, &profiles_table(), &profile_row(&updated)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(updated);
+}
+
+// --- 権限と頻度の制限 ---
+
+fn is_operator_sub(service: &Service, sub: &Bytes) -> Bool
+  intent "主体が運用者か（起動時に与えた運用者の利用者 ID と完全一致するか）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < service.operators.len() {
+    match service.operators.get(i) {
+      Some(o) => {
+        if o == sub {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn principal_of(service: &mut Service, sub: &Bytes) -> Result<Principal, ServiceError>
+  intent "認証済みの主体から契約の Principal を作る。プロフィールがあれば投稿できる（停止は契約が判定する）。運用者は設定で決まる"
+  requires none
+  ensures none
+  effects fs
+{
+  if sub.byte_len() != 16 {
+    return Err(ServiceError.Unauthenticated);
+  }
+  let mut tx = begin(&mut service)?;
+  let found = read_profile(&mut service, &mut tx, &sub)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let operator = is_operator_sub(&service, &sub);
+  return match found {
+    Some(p) => Ok(principal(p.subject, true, operator)),
+    None => Ok(principal(0, false, operator)),
+  };
+}
+
+fn rate_remaining(service: &Service, subject: Int, now: Int) -> Int
+  intent "窓の中で上限に達しているなら、窓が明けるまでの秒数を返す（達していなければ 0）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < service.post_hits.len() {
+    match service.post_hits.get(i) {
+      Some(e) => {
+        if e.subject == subject {
+          if now >= e.window_start && now - e.window_start < service.post_window && e.count >= service.post_limit {
+            return service.post_window - (now - e.window_start);
+          }
+          return 0;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn rate_record(service: &mut Service, subject: Int, now: Int)
+  intent "新しい投稿 1 件を窓に数える。窓が明けていれば新しい窓を始める"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < service.post_hits.len() {
+    match service.post_hits.get_mut(i) {
+      Some(e) => {
+        if e.subject == subject {
+          if now < e.window_start || now - e.window_start >= service.post_window {
+            e.window_start = now;
+            e.count = 1;
+          } else {
+            e.count = e.count + 1;
+          }
+          return;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  service.post_hits.push(RateEntry { subject: subject, window_start: now, count: 1 });
+}
+
+fn has_operation(store: &Store, subject: Int, operation_id: &String) -> Bool
+  intent "同じ主体・同じ操作 ID の記録が既にあるか（再送は頻度に数えない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < store.idempotency_records.len() {
+    match store.idempotency_records.get(i) {
+      Some(r) => {
+        if r.actor == subject && r.operation_id == operation_id.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn translate(error: ActionError) -> ServiceError
+  intent "契約のエラーを部品のエラーへ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match error {
+    ActionError.Unauthorized => ServiceError.Forbidden,
+    ActionError.Rejected => ServiceError.Forbidden,
+    ActionError.InvalidInput => ServiceError.InvalidInput,
+    ActionError.Conflict => ServiceError.Conflict,
+    ActionError.NotFound => ServiceError.NotFound,
+    ActionError.LimitExceeded => ServiceError.InvalidInput,
+  };
+}
+
+fn seed_post_ids(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "投稿 ID の発行の種を OS の乱数から決める（ID から投稿の順序や件数を推測できないようにする）"
+  requires none
+  ensures none
+  effects random
+{
+  let mut bytes = Bytes.new();
+  match random.bytes(4) {
+    Some(b) => {
+      bytes = b;
+    }
+    None => {
+      return Err(ServiceError.EntropyUnavailable);
+    }
+  }
+  let mut n = 0;
+  let mut i = 0;
+  while i < 4 {
+    n = n * 256 + bytes.get(i).unwrap_or(0);
+    i = i + 1;
+  }
+  service.store.id_seed = n % 2147483646 + 1;
+  return Ok(true);
+}
+
+// --- 投稿 ---
+
+fn empty_profile() -> Profile
+  intent "空のプロフィール（取り出しの既定値）"
+  requires none
+  ensures none
+  effects none
+{
+  return Profile { sub: Bytes.new(), subject: 0, handle: "", display_name: "", created: 0, updated: 0 };
+}
+
+fn empty_post() -> Post
+  intent "空の投稿（取り出しの既定値）"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_post(0, 0, "", PostState.Published, 0, 0, DeleteReason.NotDeleted, 0, 0, 0, 0);
+}
+
+fn empty_operation() -> IdempotencyRecord
+  intent "空の操作 ID の記録（取り出しの既定値）"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_operation(0, "", 0, 0, 0, 0, 0, 0);
+}
+
+fn find_post(service: &Service, post_id: Int) -> Option<Post>
+  intent "契約の Store から投稿の写しを探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < service.store.posts.len() {
+    match service.store.posts.get(i) {
+      Some(p) => {
+        if p.id == post_id {
+          return Some(restore_post(p.id, p.author, p.body.clone(), state_from(state_code(&p.state)), p.created_at, p.deleted_at, reason_from(reason_code(&p.delete_reason)), p.parent_id, p.root_id, p.attachment_count, p.like_count));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, body: &String, now: Int) -> Result<Int, ServiceError>
+  intent "認証済みの主体として投稿を作る。操作 ID で冪等（同じ内容の再送は同じ投稿 ID、違う内容は Conflict）。頻度の上限を超えたら RateLimited（429）。返信は段 4 のため受け付けない"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let replay = has_operation(&service.store, actor.subject, &operation_id);
+  if actor.subject > 0 && !replay {
+    let wait = rate_remaining(&service, actor.subject, now);
+    if wait > 0 {
+      return Err(ServiceError.RateLimited(wait));
+    }
+  }
+  seed_post_ids(&mut service)?;
+  let clk = clock_snapshot(now);
+  let mut post_id = 0;
+  match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), 0, 0) {
+    Ok(id) => {
+      post_id = id;
+    }
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  if replay {
+    return Ok(post_id);
+  }
+  let mut post = empty_post();
+  match find_post(&service, post_id) {
+    Some(p) => {
+      post = p;
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_post"));
+    }
+  }
+  let mut record = empty_operation();
+  match last_operation(&service) {
+    Some(r) => {
+      record = r;
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_operation"));
+    }
+  }
+  let mut tx = begin(&mut service)?;
+  match rel_insert(&service.database, &mut tx, &posts_table(), &post_row(&post)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_insert(&service.database, &mut tx, &idempotency_table(), &operation_row(&record)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  commit(&mut service, &mut tx)?;
+  rate_record(&mut service, actor.subject, now);
+  return Ok(post_id);
+}
+
+fn last_operation(service: &Service) -> Option<IdempotencyRecord>
+  intent "契約が最後に積んだ操作 ID の記録の写しを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = service.store.idempotency_records.len();
+  if n == 0 {
+    return None;
+  }
+  return match service.store.idempotency_records.get(n - 1) {
+    Some(r) => Some(restore_operation(r.actor, r.operation_id.clone(), r.digest_a, r.digest_b, r.body_len, r.parent_id, r.attachment_count, r.post_id)),
+    None => None,
+  };
+}
+
+pub fn get_post_public(service: &Service, post_id: Int) -> Result<PostView, ServiceError>
+  intent "公開の投稿を読む（匿名でもよい）。削除済みなら墓標（本文なし）で返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match get_post(&service.store, &anonymous(), post_id) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+pub fn delete_own_post(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Result<Bool, ServiceError>
+  intent "投稿者本人が自分の投稿を論理削除（墓標）にする。他人の投稿は Forbidden、削除済みは Forbidden、無ければ NotFound"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  if actor.subject <= 0 {
+    return Err(ServiceError.Forbidden);
+  }
+  let clk = clock_snapshot(now);
+  match delete_post(&mut service.store, &actor, &clk, post_id) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  return persist_post(&mut service, post_id, &None);
+}
+
+pub fn force_delete(service: &mut Service, sub: &Bytes, post_id: Int, reason: DeleteReason, now: Int) -> Result<Bool, ServiceError>
+  intent "運用者が投稿を強制削除（墓標）にする。理由を記録し、監査ログに残す。運用者でなければ Forbidden"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let clk = clock_snapshot(now);
+  match force_delete_post(&mut service.store, &actor, &clk, post_id, reason) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let audit = last_audit(&service);
+  return persist_post(&mut service, post_id, &audit);
+}
+
+fn last_audit(service: &Service) -> Option<AuditLog>
+  intent "契約が最後に積んだ監査ログの写しを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = service.store.audit_logs.len();
+  if n == 0 {
+    return None;
+  }
+  return match service.store.audit_logs.get(n - 1) {
+    Some(l) => Some(restore_audit(l.id, l.operator_subject, l.action.clone(), l.target_id, l.reason.clone(), l.created_at)),
+    None => None,
+  };
+}
+
+fn persist_post(service: &mut Service, post_id: Int, audit: &Option<AuditLog>) -> Result<Bool, ServiceError>
+  intent "削除後の投稿の行（本文は消去済み）と、あれば監査ログを 1 つのトランザクションで書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut post = empty_post();
+  match find_post(&service, post_id) {
+    Some(p) => {
+      post = p;
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_post"));
+    }
+  }
+  let mut tx = begin(&mut service)?;
+  match rel_replace(&service.database, &mut tx, &posts_table(), &post_row(&post)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  match audit {
+    Some(log) => {
+      match rel_insert(&service.database, &mut tx, &audit_table(), &audit_row(&log)) {
+        Ok(_) => {}
+        Err(e) => {
+          return Err(stop_after_failure(&mut service, &mut tx, &e));
+        }
+      }
+    }
+    None => {}
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(true);
+}
+
+pub fn suspend(service: &mut Service, sub: &Bytes, target_sub: &Bytes, reason: String, now: Int) -> Result<Bool, ServiceError>
+  intent "運用者が対象の主体の投稿を停止する。監査ログに残す。運用者でなければ Forbidden、対象にプロフィールが無ければ NotFound"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let mut tx = begin(&mut service)?;
+  let target = read_profile(&mut service, &mut tx, &target_sub)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let mut target_subject = 0;
+  match target {
+    Some(p) => {
+      target_subject = p.subject;
+    }
+    None => {
+      if !actor.operator {
+        return Err(ServiceError.Forbidden);
+      }
+      return Err(ServiceError.NotFound);
+    }
+  }
+  let clk = clock_snapshot(now);
+  match suspend_account(&mut service.store, &actor, &clk, target_subject, reason) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let audit = last_audit(&service);
+  let mut tx2 = begin(&mut service)?;
+  let mut row = List.new();
+  row.push(Value.IntVal(target_subject));
+  row.push(Value.IntVal(now));
+  // 既に停止済みなら置き換え、初めてなら挿入する（失敗した操作は tx を中止にするため、先に有無を調べる）。
+  let mut present = false;
+  match rel_get(&service.database, &mut tx2, &suspensions_table(), &Value.IntVal(target_subject)) {
+    Ok(found) => {
+      present = found.is_some();
+    }
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx2, &e));
+    }
+  }
+  if present {
+    match rel_replace(&service.database, &mut tx2, &suspensions_table(), &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx2, &e));
+      }
+    }
+  } else {
+    match rel_insert(&service.database, &mut tx2, &suspensions_table(), &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx2, &e));
+      }
+    }
+  }
+  match audit {
+    Some(log) => {
+      match rel_insert(&service.database, &mut tx2, &audit_table(), &audit_row(&log)) {
+        Ok(_) => {}
+        Err(e) => {
+          return Err(stop_after_failure(&mut service, &mut tx2, &e));
+        }
+      }
+    }
+    None => {}
+  }
+  commit(&mut service, &mut tx2)?;
+  return Ok(true);
+}

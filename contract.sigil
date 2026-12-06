@@ -17784,3 +17784,32 @@ pub fn get_replies(store: &Store, viewer: &Principal, root_post_id: Int, cur: Op
   }
   return Ok(paginate_views(candidates, false, limit));
 }
+
+// --- 段 2 用の公開コンストラクタ（永続化層が保存済みの行から契約の値を復元するために使う） ---
+
+pub fn restore_post(id: Int, author: Int, body: String, post_state: PostState, created_at: Int, deleted_at: Int, delete_reason: DeleteReason, parent_id: Int, root_id: Int, attachment_count: Int, like_count: Int) -> Post
+  intent "保存済みの行から投稿を復元する（段 2 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Post { id: id, author: author, body: body, state: post_state, created_at: created_at, deleted_at: deleted_at, delete_reason: delete_reason, parent_id: parent_id, root_id: root_id, attachment_count: attachment_count, like_count: like_count };
+}
+
+pub fn restore_operation(actor: Int, operation_id: String, digest_a: Int, digest_b: Int, body_len: Int, parent_id: Int, attachment_count: Int, post_id: Int) -> IdempotencyRecord
+  intent "保存済みの行から操作 ID の記録を復元する（段 2 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return IdempotencyRecord { actor: actor, operation_id: operation_id, digest_a: digest_a, digest_b: digest_b, body_len: body_len, parent_id: parent_id, attachment_count: attachment_count, post_id: post_id };
+}
+
+pub fn restore_audit(id: Int, operator_subject: Int, action: String, target_id: Int, reason: String, created_at: Int) -> AuditLog
+  intent "保存済みの行から監査ログを復元する（段 2 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return AuditLog { id: id, operator_subject: operator_subject, action: action, target_id: target_id, reason: reason, created_at: created_at };
+}
