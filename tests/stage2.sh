@@ -13,6 +13,8 @@ sigil=$(realpath -- "$(command -v "${SIGIL:-sigil}")")
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 stash_sha=860185225ca88beea5a1d45e6ebde94cc4c4162d
 rune_auth_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
+herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+raven_sha=c78e06f7e2a5494f1dd6d13f6849bd7cd3021339
 repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -53,18 +55,34 @@ cp "$stash_root"/stash/*.sigil "$root/stash/"
 for module in rune_auth rune_users rune_sessions rune_sessions_persistent; do
   cp "$rune_root/sigil/$module.sigil" "$root/"
 done
-cp "$repo_root"/*.sigil "$root/"
+cp "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$root/"
 cp "$repo_root"/tests/stage2.sigil "$root/tests/"
-if [[ ${1:-} == stage3 || ${1:-} == stage4 ]]; then
+if [[ ${1:-} == stage3 || ${1:-} == stage4 || ${1:-} == stage5 ]]; then
   cp "$repo_root"/tests/stage3.sigil "$root/tests/"
 fi
-if [[ ${1:-} == stage4 ]]; then
+if [[ ${1:-} == stage4 || ${1:-} == stage5 ]]; then
   cp "$repo_root"/tests/stage4.sigil "$root/tests/"
+fi
+if [[ ${1:-} == stage5 ]]; then
+  herald_root=$(pinned HERALD_QUEUE_ROOT https://github.com/goodnasubi/sigil-herald-queue.git "$herald_sha" sigil-herald-queue)
+  raven_root=$(pinned RAVEN_MAIL_ROOT https://github.com/goodnasubi/sigil-raven-mail.git "$raven_sha" sigil-raven-mail)
+  for module in herald_queue herald_persistence; do
+    cp "$herald_root/$module.sigil" "$root/"
+  done
+  for module in raven_limits raven_rfc5322 raven_message raven_envelope raven_records; do
+    cp "$raven_root/sigil/$module.sigil" "$root/"
+  done
+  cp "$repo_root/agora_mail.sigil" "$root/"
+  cp "$repo_root"/tests/stage5.sigil "$root/tests/"
 fi
 
 run_stage() {
   local stage=$1 entry="$root/tests/$1.sigil"
-  "$sigil" fmt --check "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$repo_root/tests/$stage.sigil"
+  if [[ $stage == stage5 ]]; then
+    "$sigil" fmt --check "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$repo_root/agora_mail.sigil" "$repo_root/tests/$stage.sigil"
+  else
+    "$sigil" fmt --check "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$repo_root/tests/$stage.sigil"
+  fi
   "$sigil" check --root "$root" "$entry"
   "$sigil" build --root "$root" "$entry" main -o "$scratch/$stage"
   if [[ $stage == stage3 ]]; then
@@ -91,6 +109,20 @@ run_stage() {
     mkdir "$scratch/eval4" "$scratch/native4"
     (cd "$scratch/eval4" && "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out")
     (cd "$scratch/native4" && "$scratch/$stage" > "$scratch/native.out")
+  elif [[ $stage == stage5 ]]; then
+    mkdir "$scratch/eval5" "$scratch/native5"
+    (cd "$scratch/eval5" && "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out")
+    (cd "$scratch/native5" && "$scratch/$stage" > "$scratch/native.out")
+    for mode in evaluator native; do
+      local report="$scratch/$mode.out"
+      local label="mail summarize dispatch ns"
+      if [[ $(sed -n '1p' "$report") != "$label" ]] || ! sed -n '2p' "$report" | grep -Eq '^[1-9][0-9]*$'; then
+        cat "$report" >&2
+        return 1
+      fi
+      printf '%s (%s) %s\n' "$label" "$mode" "$(sed -n '2p' "$report")"
+      sed -i '1,2d' "$report"
+    done
   else
     "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out"
     "$scratch/$stage" > "$scratch/native.out"
@@ -101,10 +133,13 @@ run_stage() {
   printf '%s ok (evaluator and native)\n' "$stage"
 }
 
-if [[ ${1:-} == stage4 ]]; then
+if [[ ${1:-} == stage5 ]]; then
+  run_stage stage5
+fi
+if [[ ${1:-} == stage4 || ${1:-} == stage5 ]]; then
   run_stage stage4
 fi
-if [[ ${1:-} == stage3 || ${1:-} == stage4 ]]; then
+if [[ ${1:-} == stage3 || ${1:-} == stage4 || ${1:-} == stage5 ]]; then
   run_stage stage3
 fi
 run_stage stage2

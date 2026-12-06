@@ -8,6 +8,8 @@ use contract.Cursor;
 use contract.DeleteReason;
 use contract.FollowListView;
 use contract.IdempotencyRecord;
+use contract.Notification;
+use contract.NotificationKind;
 use contract.Post;
 use contract.PostPage;
 use contract.PostState;
@@ -25,6 +27,7 @@ use contract.cursor;
 use contract.delete_post;
 use contract.empty_post_page;
 use contract.follow_allowed;
+use contract.follow_user;
 use contract.force_delete_post;
 use contract.get_blocks;
 use contract.get_followers;
@@ -36,11 +39,15 @@ use contract.hide_reply;
 use contract.is_blocked_by;
 use contract.is_following;
 use contract.like_post;
+use contract.list_notifications;
 use contract.make_post_view;
+use contract.mark_notification_read;
+use contract.mark_notifications_read_until;
 use contract.new_store;
 use contract.normalize_body;
 use contract.passes_cursor_desc;
 use contract.principal;
+use contract.purge_expired_notifications;
 use contract.reconcile_like_count;
 use contract.reply_hidden;
 use contract.restore_audit;
@@ -48,12 +55,14 @@ use contract.restore_block;
 use contract.restore_follow;
 use contract.restore_hidden;
 use contract.restore_like;
+use contract.restore_notification;
 use contract.restore_operation;
 use contract.restore_post;
 use contract.suspend_account;
 use contract.unblock_user;
 use contract.unfollow_user;
 use contract.unlike_post;
+use contract.unread_notification_count;
 use db.database.Database;
 use db.database.Tx;
 use db.database.begin_tx;
@@ -126,6 +135,7 @@ pub struct Service {
   store: Store,
   operators: List<Bytes>,
   next_subject: Int,
+  next_outbox_id: Int,
   post_limit: Int,
   post_window: Int,
   post_hits: List<RateEntry>,
@@ -699,6 +709,8 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   let profile_rows = scan_all(&mut service, &mut tx, &profiles_table())?;
   let like_rows = scan_all(&mut service, &mut tx, &"likes")?;
   let hidden_rows = scan_all(&mut service, &mut tx, &"hidden_replies")?;
+  let notif_rows = scan_all(&mut service, &mut tx, &"notifications")?;
+  let outbox_rows = scan_all(&mut service, &mut tx, &"mail_outbox")?;
   let _ = tx_rollback(&mut tx, &mut service.database);
 
   let mut store = new_store();
@@ -741,6 +753,36 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
       None => {}
     }
     hidden_at = hidden_at + 1;
+  }
+  let mut next_notif = 1;
+  let mut notif_at = 0;
+  while notif_at < notif_rows.len() {
+    match notif_rows.get(notif_at) {
+      Some(row) => {
+        let n = notification_from_row(&row);
+        if n.id >= next_notif {
+          next_notif = n.id + 1;
+        }
+        store.notifications.push(n);
+      }
+      None => {}
+    }
+    notif_at = notif_at + 1;
+  }
+  store.next_notification_id = next_notif;
+  let mut next_outbox = 1;
+  let mut outbox_at = 0;
+  while outbox_at < outbox_rows.len() {
+    match outbox_rows.get(outbox_at) {
+      Some(row) => {
+        let oid = int_column(&row, 0);
+        if oid >= next_outbox {
+          next_outbox = oid + 1;
+        }
+      }
+      None => {}
+    }
+    outbox_at = outbox_at + 1;
   }
   let mut i = 0;
   while i < post_rows.len() {
@@ -804,6 +846,7 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   }
   service.store = store;
   service.next_subject = next_subject;
+  service.next_outbox_id = next_outbox;
   return Ok(true);
 }
 
@@ -820,7 +863,7 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     Ok(d) => Ok(d),
     Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
   };
-  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, next_outbox_id: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
   let mut tx = begin(&mut service)?;
   let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
     Ok(f) => Ok(f),
@@ -839,6 +882,13 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     }
   }
   match migrate_reactions(&mut service) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = close_service(service);
+      return Err(e);
+    }
+  }
+  match migrate_notifications(&mut service) {
     Ok(_) => {}
     Err(e) => {
       let _ = close_service(service);
@@ -1328,6 +1378,7 @@ fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, paren
   }
   seed_post_ids(&mut service)?;
   let clk = clock_snapshot(now);
+  let prev_notif_len = service.store.notifications.len();
   let mut post_id = 0;
   match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), parent_id, 0) {
     Ok(id) => {
@@ -1373,6 +1424,7 @@ fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, paren
       return Err(stop_after_failure(&mut service, &mut tx, &e));
     }
   }
+  persist_new_notifications(&mut service, &mut tx, prev_notif_len)?;
   commit(&mut service, &mut tx)?;
   if parent_id > 0 {
     rate_record(&mut service.reply_hits, actor.subject, now, 3600);
@@ -1710,25 +1762,41 @@ pub fn follow(service: &mut Service, sub: &Bytes, target_sub: &Bytes, now: Int) 
   if now < 0 {
     return Err(ServiceError.InvalidInput);
   }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
   let actor = principal_of(&mut service, &sub)?;
   let target = target_subject(&mut service, &target_sub)?;
-  match follow_allowed(&service.store, &actor, target) {
-    Ok(false) => {
-      return Ok(true);
+  let already = is_following(&service.store, actor.subject, target);
+  if !already {
+    match follow_allowed(&service.store, &actor, target) {
+      Ok(true) => {}
+      Ok(false) => {
+        return Ok(true);
+      }
+      Err(e) => {
+        return Err(translate(e));
+      }
     }
-    Ok(true) => {}
+    let wait = rate_remaining(&service.follow_hits, actor.subject, now, 3600, 60);
+    if wait > 0 {
+      return Err(ServiceError.RateLimited(wait));
+    }
+  }
+  let prev_notif_len = service.store.notifications.len();
+  match follow_user(&mut service.store, &actor, &clock_snapshot(now), target) {
+    Ok(_) => {}
     Err(e) => {
       return Err(translate(e));
     }
   }
-  let wait = rate_remaining(&service.follow_hits, actor.subject, now, 3600, 60);
-  if wait > 0 {
-    return Err(ServiceError.RateLimited(wait));
+  if already {
+    return Ok(true);
   }
   let mut tx = begin(&mut service)?;
   add_edge(&mut service, &mut tx, &"follows", actor.subject, target, now)?;
+  persist_new_notifications(&mut service, &mut tx, prev_notif_len)?;
   commit(&mut service, &mut tx)?;
-  service.store.follows.push(restore_follow(actor.subject, target, now));
   rate_record(&mut service.follow_hits, actor.subject, now, 3600);
   return Ok(true);
 }
@@ -2075,8 +2143,8 @@ fn delete_likes_of(service: &mut Service, tx: &mut Tx, post_id: Int) -> Result<B
   return Ok(true);
 }
 
-fn persist_like_change(service: &mut Service, post_id: Int, subject: Int, now: Int, added: Bool) -> Result<Bool, ServiceError>
-  intent "反応の行の追加または削除と、投稿の反応数の更新を、1 つのトランザクションで書き出す"
+fn persist_like_change(service: &mut Service, post_id: Int, subject: Int, now: Int, added: Bool, prev_notif_len: Int) -> Result<Bool, ServiceError>
+  intent "反応の行の追加または削除と、投稿の反応数の更新、新規通知の追加を、1 つのトランザクションで書き出す"
   requires none
   ensures none
   effects fs
@@ -2118,6 +2186,7 @@ fn persist_like_change(service: &mut Service, post_id: Int, subject: Int, now: I
       return Err(stop_after_failure(&mut service, &mut tx, &e));
     }
   }
+  persist_new_notifications(&mut service, &mut tx, prev_notif_len)?;
   return commit(&mut service, &mut tx);
 }
 
@@ -2141,6 +2210,7 @@ pub fn like(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Resul
       return Err(ServiceError.RateLimited(wait));
     }
   }
+  let prev_notif_len = service.store.notifications.len();
   match like_post(&mut service.store, &actor, &clock_snapshot(now), post_id) {
     Ok(_) => {}
     Err(e) => {
@@ -2150,7 +2220,7 @@ pub fn like(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Resul
   if already {
     return Ok(true);
   }
-  persist_like_change(&mut service, post_id, actor.subject, now, true)?;
+  persist_like_change(&mut service, post_id, actor.subject, now, true, prev_notif_len)?;
   rate_record(&mut service.like_hits, actor.subject, now, 3600);
   return Ok(true);
 }
@@ -2178,7 +2248,8 @@ pub fn unlike(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Res
   if !had {
     return Ok(true);
   }
-  return persist_like_change(&mut service, post_id, actor.subject, now, false);
+  let notif_len = service.store.notifications.len();
+  return persist_like_change(&mut service, post_id, actor.subject, now, false, notif_len);
 }
 
 pub fn likers(service: &mut Service, sub: &Bytes, post_id: Int) -> Result<List<Int>, ServiceError>
@@ -2331,4 +2402,639 @@ pub fn reconcile_likes(service: &mut Service) -> Result<Int, ServiceError>
     mismatches = mismatches + (likes.len() - matched_likes);
   }
   return Ok(mismatches);
+}
+
+// --- 段 5 の保存・通知・メール設定・送信待ち ---
+
+pub struct NotificationListView {
+  items: List<Notification>,
+  unread_count: Int,
+  cache_control: String,
+}
+
+pub struct EmailNotificationPref {
+  subject: Int,
+  enabled: Bool,
+  email: String,
+}
+
+pub struct OutboxEntry {
+  id: Int,
+  idempotency_key: String,
+  recipient: Int,
+  recipient_email: String,
+  kind: NotificationKind,
+  target_post_id: Int,
+  created_at: Int,
+  enqueued: Bool,
+  enqueued_at: Int,
+}
+
+fn int_to_decimal(n: Int) -> String
+  intent "非負整数を 10 進数文字列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n <= 0 {
+    return "0";
+  }
+  let mut digits = Bytes.new();
+  let mut v = n;
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut out = Bytes.new();
+  let mut i = digits.byte_len() - 1;
+  while i >= 0 {
+    match digits.get(i) {
+      Some(b) => {
+        out.push(b);
+      }
+      None => {}
+    }
+    i = i - 1;
+  }
+  return out.to_string_utf8().unwrap_or("0");
+}
+
+fn outbox_idempotency_key(outbox_id: Int) -> String
+  intent "送信待ちレコード ID から冪等キーを組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let prefix = "agora-outbox-".as_bytes();
+  let num = int_to_decimal(outbox_id).as_bytes();
+  return prefix.concat(&num).to_string_utf8().unwrap_or("agora-outbox-0");
+}
+
+fn notif_kind_code(kind: &NotificationKind) -> Int
+  intent "通知の種類を保存用の整数へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind {
+    NotificationKind.Followed => 0,
+    NotificationKind.Liked => 1,
+    NotificationKind.Replied => 2,
+  };
+}
+
+fn notif_kind_from(code: Int) -> NotificationKind
+  intent "保存用の整数から通知の種類を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  if code == 1 {
+    return NotificationKind.Liked;
+  }
+  if code == 2 {
+    return NotificationKind.Replied;
+  }
+  return NotificationKind.Followed;
+}
+
+fn notification_row(n: &Notification) -> List<Value>
+  intent "通知を関係表の 1 行に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(n.id));
+  row.push(Value.IntVal(n.recipient));
+  row.push(Value.IntVal(notif_kind_code(&n.kind)));
+  row.push(Value.IntVal(n.actor));
+  row.push(Value.IntVal(n.target_post_id));
+  row.push(Value.IntVal(n.created_at));
+  let mut read_flag = 0;
+  if n.read {
+    read_flag = 1;
+  }
+  row.push(Value.IntVal(read_flag));
+  return row;
+}
+
+fn notification_from_row(row: &List<Value>) -> Notification
+  intent "関係表の 1 行から通知を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return restore_notification(int_column(&row, 0), int_column(&row, 1), notif_kind_from(int_column(&row, 2)), int_column(&row, 3), int_column(&row, 4), int_column(&row, 5), int_column(&row, 6) != 0);
+}
+
+fn outbox_row(entry: &OutboxEntry) -> List<Value>
+  intent "送信待ちレコードを関係表の 1 行に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(entry.id));
+  row.push(Value.StrVal(entry.idempotency_key.clone()));
+  row.push(Value.IntVal(entry.recipient));
+  row.push(Value.StrVal(entry.recipient_email.clone()));
+  row.push(Value.IntVal(notif_kind_code(&entry.kind)));
+  row.push(Value.IntVal(entry.target_post_id));
+  row.push(Value.IntVal(entry.created_at));
+  let mut status = 0;
+  if entry.enqueued {
+    status = 1;
+  }
+  row.push(Value.IntVal(status));
+  row.push(Value.IntVal(entry.enqueued_at));
+  return row;
+}
+
+fn outbox_from_row(row: &List<Value>) -> OutboxEntry
+  intent "関係表の 1 行から送信待ちレコードを復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return OutboxEntry { id: int_column(&row, 0), idempotency_key: str_column(&row, 1), recipient: int_column(&row, 2), recipient_email: str_column(&row, 3), kind: notif_kind_from(int_column(&row, 4)), target_post_id: int_column(&row, 5), created_at: int_column(&row, 6), enqueued: int_column(&row, 7) != 0, enqueued_at: int_column(&row, 8) };
+}
+
+fn migrate_notifications(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "段 4 までのデータを保ったまま、通知・メール通知設定・送信待ちの表を一度だけ同時に作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  match rel_table_exists(&service.database, &mut tx, &"notifications") {
+    Ok(true) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Ok(true);
+    }
+    Ok(false) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut notifs = List.new();
+  notifs.push(column("id", tag_int()));
+  notifs.push(column("recipient", tag_int()));
+  notifs.push(column("kind", tag_int()));
+  notifs.push(column("actor", tag_int()));
+  notifs.push(column("target_post_id", tag_int()));
+  notifs.push(column("created_at", tag_int()));
+  notifs.push(column("read", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"notifications", &notifs, &"id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut prefs = List.new();
+  prefs.push(column("subject", tag_int()));
+  prefs.push(column("email_enabled", tag_int()));
+  prefs.push(column("email_address", tag_str()));
+  match rel_create_table(&service.database, &mut tx, &"notification_prefs", &prefs, &"subject") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut outbox = List.new();
+  outbox.push(column("outbox_id", tag_int()));
+  outbox.push(column("idempotency_key", tag_str()));
+  outbox.push(column("recipient", tag_int()));
+  outbox.push(column("recipient_email", tag_str()));
+  outbox.push(column("kind", tag_int()));
+  outbox.push(column("target_post_id", tag_int()));
+  outbox.push(column("created_at", tag_int()));
+  outbox.push(column("status", tag_int()));
+  outbox.push(column("enqueued_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"mail_outbox", &outbox, &"outbox_id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+fn read_email_pref_in_tx(service: &mut Service, tx: &mut Tx, subject: Int) -> Result<Option<EmailNotificationPref>, ServiceError>
+  intent "トランザクション内で主体のメール通知設定を読む"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&service.database, &mut tx, &"notification_prefs", &Value.IntVal(subject)) {
+    Ok(Some(row)) => Ok(Some(EmailNotificationPref { subject: int_column(&row, 0), enabled: int_column(&row, 1) != 0, email: str_column(&row, 2) })),
+    Ok(None) => Ok(None),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  };
+}
+
+fn persist_new_notifications(service: &mut Service, tx: &mut Tx, prev_len: Int) -> Result<Bool, ServiceError>
+  intent "契約が新たに積んだ通知を notifications 表へ保存し、メール設定が有効な宛先には同じトランザクションで mail_outbox へ送信待ちレコードを積む"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut i = prev_len;
+  while i < service.store.notifications.len() {
+    let mut opt_n = None;
+    match service.store.notifications.get(i) {
+      Some(n) => {
+        opt_n = Some(restore_notification(n.id, n.recipient, n.kind.clone(), n.actor, n.target_post_id, n.created_at, n.read));
+      }
+      None => {}
+    }
+    match opt_n {
+      Some(n) => {
+        match rel_insert(&service.database, &mut tx, &"notifications", &notification_row(&n)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+        match read_email_pref_in_tx(&mut service, &mut tx, n.recipient)? {
+          Some(pref) => {
+            if pref.enabled && pref.email.as_bytes().byte_len() > 0 {
+              let oid = service.next_outbox_id;
+              service.next_outbox_id = service.next_outbox_id + 1;
+              let entry = OutboxEntry { id: oid, idempotency_key: outbox_idempotency_key(oid), recipient: n.recipient, recipient_email: pref.email, kind: n.kind.clone(), target_post_id: n.target_post_id, created_at: n.created_at, enqueued: false, enqueued_at: 0 };
+              match rel_insert(&service.database, &mut tx, &"mail_outbox", &outbox_row(&entry)) {
+                Ok(_) => {}
+                Err(e) => {
+                  return Err(stop_after_failure(&mut service, &mut tx, &e));
+                }
+              }
+            }
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+pub fn notifications(service: &mut Service, sub: &Bytes, now: Int) -> Result<NotificationListView, ServiceError>
+  intent "GET /api/notifications 相当。閲覧者に見える通知一覧（新しい順）と未読数（上限 99）を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  let clk = clock_snapshot(now);
+  let mut items = List.new();
+  match list_notifications(&service.store, &viewer, &clk) {
+    Ok(list) => {
+      items = list;
+    }
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let mut unread = 0;
+  match unread_notification_count(&service.store, &viewer, &clk) {
+    Ok(c) => {
+      unread = c;
+    }
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  return Ok(NotificationListView { items: items, unread_count: unread, cache_control: "private, no-store" });
+}
+
+pub fn unread_count(service: &mut Service, sub: &Bytes, now: Int) -> Result<Int, ServiceError>
+  intent "認証済み利用者の未読通知数（上限 99）を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  return match unread_notification_count(&service.store, &viewer, &clock_snapshot(now)) {
+    Ok(c) => Ok(c),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+pub fn mark_read(service: &mut Service, sub: &Bytes, notification_id: Int) -> Result<Bool, ServiceError>
+  intent "POST /api/notifications/read の個別既読。契約を更新し同じトランザクションで notifications 表へ書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  match mark_notification_read(&mut service.store, &viewer, notification_id) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let mut updated = None;
+  let mut i = 0;
+  while i < service.store.notifications.len() {
+    match service.store.notifications.get(i) {
+      Some(n) => {
+        if n.id == notification_id {
+          updated = Some(restore_notification(n.id, n.recipient, n.kind.clone(), n.actor, n.target_post_id, n.created_at, n.read));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  match updated {
+    Some(n) => {
+      let mut tx = begin(&mut service)?;
+      match rel_replace(&service.database, &mut tx, &"notifications", &notification_row(&n)) {
+        Ok(_) => {}
+        Err(e) => {
+          return Err(stop_after_failure(&mut service, &mut tx, &e));
+        }
+      }
+      return commit(&mut service, &mut tx);
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_notification"));
+    }
+  }
+}
+
+pub fn mark_read_until(service: &mut Service, sub: &Bytes, until_ts: Int) -> Result<Int, ServiceError>
+  intent "POST /api/notifications/read の時刻までの一括既読。更新された行を同じトランザクションで notifications 表へ書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  if until_ts < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  let mut count = 0;
+  match mark_notifications_read_until(&mut service.store, &viewer, until_ts) {
+    Ok(c) => {
+      count = c;
+    }
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  if count == 0 {
+    return Ok(0);
+  }
+  let mut tx = begin(&mut service)?;
+  let mut i = 0;
+  while i < service.store.notifications.len() {
+    let mut opt_n = None;
+    match service.store.notifications.get(i) {
+      Some(n) => {
+        if n.recipient == viewer.subject && n.read && n.created_at <= until_ts {
+          opt_n = Some(restore_notification(n.id, n.recipient, n.kind.clone(), n.actor, n.target_post_id, n.created_at, n.read));
+        }
+      }
+      None => {}
+    }
+    match opt_n {
+      Some(n) => {
+        match rel_replace(&service.database, &mut tx, &"notifications", &notification_row(&n)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(count);
+}
+
+pub fn purge_notifications(service: &mut Service, now: Int) -> Result<Int, ServiceError>
+  intent "90 日の保持期限を過ぎた通知行を定期走査で回収し、DB からも削除する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut expired_ids = List.new();
+  let mut i = 0;
+  while i < service.store.notifications.len() {
+    match service.store.notifications.get(i) {
+      Some(n) => {
+        if now - n.created_at >= service.store.notification_retention_seconds {
+          expired_ids.push(n.id);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let purged = purge_expired_notifications(&mut service.store, &clock_snapshot(now));
+  if purged == 0 {
+    return Ok(0);
+  }
+  let mut tx = begin(&mut service)?;
+  let mut j = 0;
+  while j < expired_ids.len() {
+    match expired_ids.get(j) {
+      Some(nid) => {
+        match rel_delete(&service.database, &mut tx, &"notifications", &Value.IntVal(nid)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(purged);
+}
+
+pub fn set_email_notification(service: &mut Service, sub: &Bytes, enabled: Bool, email: String) -> Result<Bool, ServiceError>
+  intent "利用者のメール通知設定を保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  if enabled && email.as_bytes().byte_len() == 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let mut row = List.new();
+  row.push(Value.IntVal(actor.subject));
+  let mut flag = 0;
+  if enabled {
+    flag = 1;
+  }
+  row.push(Value.IntVal(flag));
+  row.push(Value.StrVal(email));
+  let mut tx = begin(&mut service)?;
+  let mut exists = false;
+  match rel_get(&service.database, &mut tx, &"notification_prefs", &Value.IntVal(actor.subject)) {
+    Ok(Some(_)) => {
+      exists = true;
+    }
+    Ok(None) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  if exists {
+    match rel_replace(&service.database, &mut tx, &"notification_prefs", &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  } else {
+    match rel_insert(&service.database, &mut tx, &"notification_prefs", &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+pub fn get_email_notification(service: &mut Service, sub: &Bytes) -> Result<EmailNotificationPref, ServiceError>
+  intent "利用者のメール通知設定を取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let mut tx = begin(&mut service)?;
+  let mut pref = EmailNotificationPref { subject: actor.subject, enabled: false, email: "" };
+  match rel_get(&service.database, &mut tx, &"notification_prefs", &Value.IntVal(actor.subject)) {
+    Ok(Some(row)) => {
+      pref = EmailNotificationPref { subject: int_column(&row, 0), enabled: int_column(&row, 1) != 0, email: str_column(&row, 2) };
+    }
+    Ok(None) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return Ok(pref);
+}
+
+pub fn pending_outbox(service: &mut Service) -> Result<List<OutboxEntry>, ServiceError>
+  intent "未投入の送信待ちレコードを outbox_id 昇順で返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut tx = begin(&mut service)?;
+  let rows = scan_all(&mut service, &mut tx, &"mail_outbox")?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let mut entries = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let entry = outbox_from_row(&row);
+        if !entry.enqueued {
+          entries.push(entry);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(entries);
+}
+
+pub fn mark_outbox_enqueued(service: &mut Service, outbox_ids: &List<Int>, now: Int) -> Result<Int, ServiceError>
+  intent "指定した送信待ちレコードを投入済みとして 1 つのトランザクションで記録する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  if outbox_ids.len() == 0 {
+    return Ok(0);
+  }
+  let mut tx = begin(&mut service)?;
+  let mut marked = 0;
+  let mut i = 0;
+  while i < outbox_ids.len() {
+    match outbox_ids.get(i) {
+      Some(oid) => {
+        match rel_get(&service.database, &mut tx, &"mail_outbox", &Value.IntVal(oid)) {
+          Ok(Some(row)) => {
+            let mut entry = outbox_from_row(&row);
+            if !entry.enqueued {
+              entry.enqueued = true;
+              entry.enqueued_at = now;
+              match rel_replace(&service.database, &mut tx, &"mail_outbox", &outbox_row(&entry)) {
+                Ok(_) => {
+                  marked = marked + 1;
+                }
+                Err(e) => {
+                  return Err(stop_after_failure(&mut service, &mut tx, &e));
+                }
+              }
+            }
+          }
+          Ok(None) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(marked);
 }
