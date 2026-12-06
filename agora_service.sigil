@@ -48,7 +48,6 @@ use contract.normalize_body;
 use contract.passes_cursor_desc;
 use contract.principal;
 use contract.purge_expired_notifications;
-use contract.reconcile_like_count;
 use contract.reply_hidden;
 use contract.restore_audit;
 use contract.restore_block;
@@ -1518,7 +1517,7 @@ pub fn delete_own_post(service: &mut Service, sub: &Bytes, post_id: Int, now: In
       return Err(translate(e));
     }
   }
-  return persist_post(&mut service, post_id, &None);
+  return persist_deleted_post(&mut service, post_id, &None);
 }
 
 pub fn force_delete(service: &mut Service, sub: &Bytes, post_id: Int, reason: DeleteReason, now: Int) -> Result<Bool, ServiceError>
@@ -1539,7 +1538,7 @@ pub fn force_delete(service: &mut Service, sub: &Bytes, post_id: Int, reason: De
     }
   }
   let audit = last_audit(&service);
-  return persist_post(&mut service, post_id, &audit);
+  return persist_deleted_post(&mut service, post_id, &audit);
 }
 
 fn last_audit(service: &Service) -> Option<AuditLog>
@@ -1558,8 +1557,8 @@ fn last_audit(service: &Service) -> Option<AuditLog>
   };
 }
 
-fn persist_post(service: &mut Service, post_id: Int, audit: &Option<AuditLog>) -> Result<Bool, ServiceError>
-  intent "削除後の投稿の行（本文は消去済み）と、あれば監査ログを 1 つのトランザクションで書き出す"
+fn persist_deleted_post(service: &mut Service, post_id: Int, audit: &Option<AuditLog>) -> Result<Bool, ServiceError>
+  intent "墓標（削除済み）になった投稿の行（本文は消去済み）と、あれば監査ログを 1 つのトランザクションで書き出す。墓標状態のときだけ反応行も消去する"
   requires none
   ensures none
   effects fs
@@ -1582,7 +1581,9 @@ fn persist_post(service: &mut Service, post_id: Int, audit: &Option<AuditLog>) -
     }
   }
   // 墓標になった投稿への反応は、同じトランザクションで消す（反応から投稿を辿れなくする）。
-  delete_likes_of(&mut service, &mut tx, post_id)?;
+  if state_code(&post.state) == 1 {
+    delete_likes_of(&mut service, &mut tx, post_id)?;
+  }
   match audit {
     Some(log) => {
       match rel_insert(&service.database, &mut tx, &audit_table(), &audit_row(&log)) {
@@ -2126,25 +2127,20 @@ fn migrate_reactions(service: &mut Service) -> Result<Bool, ServiceError>
   return commit(&mut service, &mut tx);
 }
 
-fn liked_by(store: &Store, post_id: Int, subject: Int) -> Bool
-  intent "主体がこの投稿に反応済みか"
+fn liked_by(service: &mut Service, post_id: Int, subject: Int) -> Result<Bool, ServiceError>
+  intent "主体がこの投稿に反応済みか（likes 表の主キー pair による O(log |likes|) 参照）"
   requires none
   ensures none
-  effects none
+  effects fs
 {
-  let mut i = 0;
-  while i < store.likes.len() {
-    match store.likes.get(i) {
-      Some(l) => {
-        if l.post_id == post_id && l.actor == subject {
-          return true;
-        }
-      }
-      None => {}
-    }
-    i = i + 1;
-  }
-  return false;
+  let mut tx = begin(&mut service)?;
+  let found = match rel_get(&service.database, &mut tx, &"likes", &pair_key(post_id, subject)) {
+    Ok(Some(_)) => Ok(true),
+    Ok(None) => Ok(false),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return Ok(found);
 }
 
 fn delete_likes_of(service: &mut Service, tx: &mut Tx, post_id: Int) -> Result<Bool, ServiceError>
@@ -2236,7 +2232,10 @@ pub fn like(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Resul
     return Err(ServiceError.Stopped);
   }
   let actor = principal_of(&mut service, &sub)?;
-  let already = actor.subject > 0 && liked_by(&service.store, post_id, actor.subject);
+  let mut already = false;
+  if actor.subject > 0 {
+    already = liked_by(&mut service, post_id, actor.subject)?;
+  }
   if actor.subject > 0 && !already {
     let wait = rate_remaining(&service.like_hits, actor.subject, now, 3600, default_like_limit());
     if wait > 0 {
@@ -2271,7 +2270,10 @@ pub fn unlike(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Res
     return Err(ServiceError.Stopped);
   }
   let actor = principal_of(&mut service, &sub)?;
-  let had = actor.subject > 0 && liked_by(&service.store, post_id, actor.subject);
+  let mut had = false;
+  if actor.subject > 0 {
+    had = liked_by(&mut service, post_id, actor.subject)?;
+  }
   match unlike_post(&mut service.store, &actor, post_id) {
     Ok(_) => {}
     Err(e) => {
@@ -2389,6 +2391,46 @@ fn hidden_from(service: &Service, viewer: &Principal, post: &Post) -> Bool
   };
 }
 
+struct LikeTally {
+  post_id: Int,
+  db_count: Int,
+  db_rows: Int,
+  store_count: Int,
+  store_like_count: Int,
+  has_store_post: Bool,
+}
+
+fn find_tally_index(tallies: &List<LikeTally>, post_id: Int) -> Int
+  intent "post_id 昇順の LikeTally 一覧から二分探索で添字を返す。無ければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let mut lo = 0;
+  let mut hi = tallies.len();
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2;
+    let mut mid_id = -1;
+    match tallies.get(mid) {
+      Some(t) => {
+        mid_id = t.post_id;
+      }
+      None => {
+        return -1;
+      }
+    }
+    if mid_id == post_id {
+      return mid;
+    }
+    if mid_id < post_id {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return -1;
+}
+
 pub fn reconcile_likes(service: &mut Service) -> Result<Int, ServiceError>
   intent "定期走査: 保存した反応の行数と、投稿の反応数（保存した列と契約の照合）を突き合わせ、食い違う投稿と、投稿の無い反応の数を返す。0 ならずれは無い"
   requires none
@@ -2400,36 +2442,126 @@ pub fn reconcile_likes(service: &mut Service) -> Result<Int, ServiceError>
   }
   let mut tx = begin(&mut service)?;
   let posts = scan_all(&mut service, &mut tx, &posts_table())?;
-  let likes = scan_all(&mut service, &mut tx, &"likes")?;
+  let likes = match rel_scan_index(&service.database, &mut tx, &"likes_post", &None, &None, &ScanOrder.Asc, -1) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
   let _ = tx_rollback(&mut tx, &mut service.database);
-  let mut mismatches = 0;
-  let mut matched_likes = 0;
+  let mut tallies = List.new();
   let mut i = 0;
   while i < posts.len() {
     match posts.get(i) {
       Some(row) => {
-        let id = int_column(&row, 0);
-        let mut rows = 0;
-        let mut k = 0;
-        while k < likes.len() {
-          match likes.get(k) {
-            Some(l) => {
-              if int_column(&l, 1) == id {
-                rows = rows + 1;
-              }
+        tallies.push(LikeTally { post_id: int_column(&row, 0), db_count: int_column(&row, 10), db_rows: 0, store_count: 0, store_like_count: -1, has_store_post: false });
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  // posts は主キー id 昇順、likes は likes_post 索引の post_id 昇順なので O(|posts| + |likes|) で突合する。
+  let mut matched_likes = 0;
+  let mut ti = 0;
+  let mut lk = 0;
+  while ti < tallies.len() {
+    let mut id = -1;
+    match tallies.get(ti) {
+      Some(t) => {
+        id = t.post_id;
+      }
+      None => {}
+    }
+    let mut skip = true;
+    while skip && lk < likes.len() {
+      match likes.get(lk) {
+        Some(l) => {
+          if int_column(&l, 1) < id {
+            lk = lk + 1;
+          } else {
+            skip = false;
+          }
+        }
+        None => {
+          skip = false;
+        }
+      }
+    }
+    let mut rows = 0;
+    let mut counting = true;
+    while counting && lk < likes.len() {
+      match likes.get(lk) {
+        Some(l) => {
+          if int_column(&l, 1) == id {
+            rows = rows + 1;
+            lk = lk + 1;
+          } else {
+            counting = false;
+          }
+        }
+        None => {
+          counting = false;
+        }
+      }
+    }
+    matched_likes = matched_likes + rows;
+    match tallies.get_mut(ti) {
+      Some(t) => {
+        t.db_rows = rows;
+      }
+      None => {}
+    }
+    ti = ti + 1;
+  }
+  // 契約 Store 側の整合も O((|posts| + |likes|) log |posts|) で集計する。
+  let mut sp = 0;
+  while sp < service.store.posts.len() {
+    match service.store.posts.get(sp) {
+      Some(p) => {
+        let idx = find_tally_index(&tallies, p.id);
+        if idx >= 0 {
+          match tallies.get_mut(idx) {
+            Some(t) => {
+              t.has_store_post = true;
+              t.store_like_count = p.like_count;
             }
             None => {}
           }
-          k = k + 1;
         }
-        matched_likes = matched_likes + rows;
-        if rows != int_column(&row, 10) || !reconcile_like_count(&service.store, id) {
+      }
+      None => {}
+    }
+    sp = sp + 1;
+  }
+  let mut sl = 0;
+  while sl < service.store.likes.len() {
+    match service.store.likes.get(sl) {
+      Some(l) => {
+        let idx = find_tally_index(&tallies, l.post_id);
+        if idx >= 0 {
+          match tallies.get_mut(idx) {
+            Some(t) => {
+              t.store_count = t.store_count + 1;
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+    sl = sl + 1;
+  }
+  let mut mismatches = 0;
+  let mut mi = 0;
+  while mi < tallies.len() {
+    match tallies.get(mi) {
+      Some(t) => {
+        let store_ok = t.has_store_post && t.store_like_count == t.store_count;
+        if t.db_rows != t.db_count || !store_ok {
           mismatches = mismatches + 1;
         }
       }
       None => {}
     }
-    i = i + 1;
+    mi = mi + 1;
   }
   if matched_likes != likes.len() {
     mismatches = mismatches + (likes.len() - matched_likes);
@@ -3282,7 +3414,7 @@ pub fn seal_pending_outbox(service: &mut Service, window_seconds: Int, now: Int)
           match batches.get_mut(b) {
             Some(batch) => {
               let diff = entry.created_at - batch.first_created_at;
-              if batch.recipient == entry.recipient && same_notif_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
+              if batch.recipient == entry.recipient && batch.recipient_email == entry.recipient_email && same_notif_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
                 batch.count = batch.count + 1;
                 merged = true;
               }

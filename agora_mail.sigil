@@ -184,7 +184,7 @@ pub fn summarize_outbox(entries: &List<OutboxEntry>, window_seconds: Int) -> Lis
           match batches.get_mut(b) {
             Some(batch) => {
               let diff = entry.created_at - batch.first_created_at;
-              if batch.recipient == entry.recipient && same_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
+              if batch.recipient == entry.recipient && batch.recipient_email == entry.recipient_email && same_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
                 batch.outbox_ids.push(entry.id);
                 batch.count = batch.count + 1;
                 merged = true;

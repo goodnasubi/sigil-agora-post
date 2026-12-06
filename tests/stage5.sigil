@@ -10,6 +10,7 @@ use agora_auth.start_session;
 use agora_mail.build_persisted_envelope;
 use agora_mail.default_summary_window_seconds;
 use agora_mail.dispatch_outbox;
+use agora_mail.summarize_outbox;
 use agora_service.ServiceError;
 use agora_service.block;
 use agora_service.close_service;
@@ -495,6 +496,56 @@ fn test_p2_review_fixes() -> Result<Bool, Int>
   let _ = verify(stale_not_found, "delayed mark_read on expired id returns NotFound")?;
   let unread_after = unread_count(&mut svc3, &alice, expired_ts + 30).map_err(|e| 149)?;
   let _ = verify(unread_after == 1, "new notification remains unread")?;
+
+  // 4. メールアドレス変更前後の pending 通知は別バッチに分かれ、各通知の宛先アドレスが保持される
+  // 直前の follow で alice@example.test 宛の Followed 通知が 1 件 pending になっている。
+  // メールアドレスを変更した直後に同一ウィンドウ内で carol が alice をフォローする。
+  let _ = set_email_notification(&mut svc3, &alice, true, "alice-new@example.test").map_err(|e| 151)?;
+  let _ = follow(&mut svc3, &carol, &alice, expired_ts + 40).map_err(|e| 152)?;
+  let pending_entries = pending_outbox(&mut svc3).map_err(|e| 153)?;
+  let summarized = summarize_outbox(&pending_entries, default_summary_window_seconds());
+  let _ = verify(summarized.len() == 2, "summarize_outbox separates batches by recipient_email")?;
+  let mut sum_has_old = false;
+  let mut sum_has_new = false;
+  let mut s_i = 0;
+  while s_i < summarized.len() {
+    match summarized.get(s_i) {
+      Some(b) => {
+        if b.recipient_email == "alice@example.test" && b.count == 1 {
+          sum_has_old = true;
+        }
+        if b.recipient_email == "alice-new@example.test" && b.count == 1 {
+          sum_has_new = true;
+        }
+      }
+      None => {}
+    }
+    s_i = s_i + 1;
+  }
+  let _ = verify(sum_has_old && sum_has_new, "summarize_outbox keeps both old and new recipient_email")?;
+
+  let sealed_batches = seal_pending_outbox(&mut svc3, default_summary_window_seconds(), expired_ts + 45).map_err(|e| 154)?;
+  let _ = verify(sealed_batches == 2, "seal_pending_outbox separates batches by recipient_email")?;
+  let persisted_batches = pending_mail_batches(&mut svc3).map_err(|e| 155)?;
+  let mut pers_has_old = false;
+  let mut pers_has_new = false;
+  let mut p_i = 0;
+  while p_i < persisted_batches.len() {
+    match persisted_batches.get(p_i) {
+      Some(b) => {
+        if b.recipient_email == "alice@example.test" && b.count == 1 {
+          pers_has_old = true;
+        }
+        if b.recipient_email == "alice-new@example.test" && b.count == 1 {
+          pers_has_new = true;
+        }
+      }
+      None => {}
+    }
+    p_i = p_i + 1;
+  }
+  let _ = verify(pers_has_old && pers_has_new, "seal_pending_outbox keeps both old and new recipient_email")?;
+
   let _ = close_service(svc3).map_err(|e| 150)?;
   return Ok(true);
 }
