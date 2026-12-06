@@ -1,0 +1,404 @@
+module tests.stage3
+  targets server
+  trust none
+
+use agora_auth.authenticate;
+use agora_auth.close_auth;
+use agora_auth.open_auth;
+use agora_auth.sign_up;
+use agora_auth.start_session;
+use agora_service.ServiceError;
+use agora_service.block;
+use agora_service.blocks;
+use agora_service.close_service;
+use agora_service.create_post;
+use agora_service.create_profile;
+use agora_service.delete_own_post;
+use agora_service.follow;
+use agora_service.followers;
+use agora_service.following;
+use agora_service.home_timeline;
+use agora_service.http_status;
+use agora_service.open_service;
+use agora_service.service_db_id;
+use agora_service.subject_timeline;
+use agora_service.unblock;
+use agora_service.unfollow;
+use contract.PostView;
+use contract.cursor;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.error.DbError;
+use db.relation.rel_drop_index;
+use db.relation.rel_drop_table;
+use db.relation.rel_insert;
+use db.types.Value;
+
+fn verify(ok: Bool, message: String) -> Result<Bool, ServiceError>
+  intent "失敗した検査の内容を表示する"
+  requires none
+  ensures none
+  effects console
+{
+  if !ok {
+    console.log(&message);
+    return Err(ServiceError.InvalidInput);
+  }
+  return Ok(true);
+}
+
+fn sub(n: Int) -> Bytes
+  intent "試験用の一意な利用者 ID"
+  requires none
+  ensures none
+  effects none
+{
+  let mut id = Bytes.new();
+  id.push(n / 256);
+  id.push(n % 256);
+  while id.byte_len() < 16 {
+    id.push(0);
+  }
+  return id;
+}
+
+fn handle(n: Int) -> String
+  intent "試験用の一意なハンドルを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = "user".as_bytes();
+  name.push(97 + n / 676);
+  name.push(97 + n / 26 % 26);
+  name.push(97 + n % 26);
+  return name.to_string_utf8().unwrap_or("");
+}
+
+fn status(outcome: Result<Bool, ServiceError>) -> Int
+  intent "エラーの HTTP 状態を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Ok(_) => 200,
+    Err(e) => http_status(&e),
+  };
+}
+
+fn authenticate_alice() -> Result<Bytes, ServiceError>
+  intent "rune-auth の永続セッションから実際に認証された利用者 ID を得る"
+  requires none
+  ensures none
+  effects fs, random, task.suspend
+{
+  let mut auth = match open_auth("stage3-users", "stage3-sessions", 4096) {
+    Ok(auth) => Ok(auth),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let user = match sign_up(&mut auth, &"alice".as_bytes(), &Secret.from_bytes("correct horse battery".as_bytes()), 0) {
+    Ok(user) => Ok(user),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let session = match start_session(&mut auth, &user, 1, 3600) {
+    Ok(session) => Ok(session),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let found = authenticate(&mut auth, &session, 2);
+  let _ = close_auth(auth);
+  return match found {
+    Some(id) => Ok(id),
+    None => Err(ServiceError.Unauthenticated),
+  };
+}
+
+fn stage2_schema(dir: &String) -> Result<Bool, DbError>
+  intent "段 3 の表と索引を外し、既存の段 2 データベースと同じ構成にする"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database(dir.clone(), service_db_id())?;
+  let mut tx = begin_tx(&mut database)?;
+  rel_drop_index(&database, &mut tx, &"posts_created")?;
+  rel_drop_index(&database, &mut tx, &"posts_author")?;
+  rel_drop_table(&database, &mut tx, &"blocks")?;
+  rel_drop_table(&database, &mut tx, &"follows")?;
+  tx_commit(&mut tx, &mut database)?;
+  return close_database(database);
+}
+
+fn functional() -> Result<Bool, ServiceError>
+  intent "実 DB でグラフの効果、ページ境界、再起動と頻度制限を検査する"
+  requires none
+  ensures none
+  effects clock, console, fs, random, task.suspend
+{
+  let dir = "stage3-functional";
+  let mut service = open_service(dir.clone(), List.new(), 100, 3600)?;
+  let alice = authenticate_alice()?;
+  let bob = sub(2);
+  let outsider = sub(3);
+  create_profile(&mut service, &alice, &"alice", &"Alice", 0)?;
+  create_profile(&mut service, &bob, &"bob", &"Bob", 0)?;
+  create_profile(&mut service, &outsider, &"outsider", &"Outsider", 0)?;
+  create_post(&mut service, &bob, &"old", &"too old", 0)?;
+  let boundary = create_post(&mut service, &bob, &"boundary", &"at boundary", 1)?;
+  close_service(service)?;
+  verify(stage2_schema(&dir).is_ok(), "prepare stage 2 database")?;
+  service = open_service(dir.clone(), List.new(), 100, 3600)?;
+  verify(status(follow(&mut service, &alice, &alice, 1)) == 403, "self-follow must be rejected")?;
+  follow(&mut service, &alice, &bob, 1)?;
+  follow(&mut service, &alice, &bob, 1)?;
+  follow(&mut service, &bob, &alice, 1)?;
+  let outgoing = following(&mut service, &alice)?;
+  let incoming = followers(&mut service, &alice)?;
+  let other = following(&mut service, &outsider)?;
+  verify(outgoing.count == 1 && incoming.count == 1 && other.count == 0, "graph is directional, idempotent and scoped to its owner")?;
+  let no_blocks = blocks(&mut service, &Bytes.new()).is_err();
+  verify(no_blocks && following(&mut service, &sub(99)).is_err(), "graph requires an authenticated profile")?;
+
+  let bob_post = create_post(&mut service, &bob, &"same", &"Bob post", 2)?;
+  let alice_post = create_post(&mut service, &alice, &"same", &"Alice post", 2)?;
+  create_post(&mut service, &outsider, &"private-to-home", &"not followed", 2)?;
+  let now = 604801;
+  let first = home_timeline(&mut service, &alice, now, None, 1)?;
+  let mut high = bob_post;
+  let mut low = alice_post;
+  if alice_post > bob_post {
+    high = alice_post;
+    low = bob_post;
+  }
+  verify(first.cache_control == "private, no-store" && first.page.items.len() == 1 && ids(&first.page.items, 0) == high && first.page.next_cursor.is_some(), "home order and cache control")?;
+  create_post(&mut service, &alice, &"inserted", &"newer than cursor", 3)?;
+  if low == bob_post {
+    delete_own_post(&mut service, &bob, low, 4)?;
+  } else {
+    delete_own_post(&mut service, &alice, low, 4)?;
+  }
+  let second = home_timeline(&mut service, &alice, now, first.page.next_cursor, 50)?;
+  verify(second.page.items.len() == 2 && ids(&second.page.items, 0) == low && ids(&second.page.items, 1) == boundary && second.page.next_cursor.is_none(), "same-time cursor, insert and seven-day boundary")?;
+  verify(match second.page.items.get(0) {
+    Some(post) => post.is_tombstone && post.body == "",
+    None => false,
+  }, "tombstone keeps its page position without its body")?;
+
+  unfollow(&mut service, &alice, &bob)?;
+  unfollow(&mut service, &alice, &bob)?;
+  let unfollowed = home_timeline(&mut service, &alice, now, None, 0)?;
+  verify(unfollowed.page.items.len() == 2, "unfollow must take effect immediately")?;
+  follow(&mut service, &alice, &bob, 1)?;
+  block(&mut service, &alice, &bob, 4)?;
+  block(&mut service, &alice, &bob, 5)?;
+  let no_outgoing = following(&mut service, &alice)?;
+  let no_incoming = followers(&mut service, &alice)?;
+  let own_blocks = blocks(&mut service, &alice)?;
+  let other_blocks = blocks(&mut service, &bob)?;
+  verify(no_outgoing.count == 0 && no_incoming.count == 0 && own_blocks.len() == 1 && other_blocks.len() == 0, "block removes both follows and keeps its list private")?;
+  let blocked_forward = status(follow(&mut service, &alice, &bob, 6));
+  let blocked_reverse = status(follow(&mut service, &bob, &alice, 6));
+  let unknown = status(follow(&mut service, &bob, &sub(99), 6));
+  verify(blocked_forward == 403 && blocked_reverse == unknown, "blocked follows return uniform denial")?;
+  let forged = subject_timeline(&mut service, &Some(alice.clone()), &bob, Some(cursor(now, high)), 50)?;
+  let public = subject_timeline(&mut service, &None, &bob, None, 1)?;
+  let public_rest = subject_timeline(&mut service, &None, &bob, public.page.next_cursor, 50)?;
+  verify(ids(&public.page.items, 0) == bob_post && public_rest.page.items.len() == 2 && ids(&public_rest.page.items, 0) == boundary && public_rest.page.next_cursor.is_none(), "subject timeline is paginated without the home cutoff")?;
+  let forged_home = home_timeline(&mut service, &alice, now, Some(cursor(now + 10, high)), 50)?;
+  verify(forged.cache_control == "private, no-store" && forged.page.items.len() == 0 && forged_home.page.items.len() == 2, "forged cursor cannot bypass current visibility")?;
+
+  follow(&mut service, &bob, &outsider, 8)?;
+  close_service(service)?;
+  let mut reopened = open_service(dir, List.new(), 100, 3600)?;
+  let saved_blocks = blocks(&mut reopened, &alice)?;
+  let saved_outgoing = following(&mut reopened, &alice)?;
+  let saved_other = following(&mut reopened, &bob)?;
+  verify(saved_blocks.len() == 1 && saved_outgoing.count == 0 && saved_other.count == 1 && status(follow(&mut reopened, &bob, &alice, 9)) == 403, "block and follow deletion persist")?;
+  unblock(&mut reopened, &alice, &bob)?;
+  unblock(&mut reopened, &alice, &bob)?;
+  let still_unfollowed = following(&mut reopened, &alice)?;
+  verify(still_unfollowed.count == 0, "unblocking does not restore follows")?;
+
+  let mut n = 4;
+  while n < 65 {
+    create_profile(&mut reopened, &sub(n), &handle(n), &"Rate test", 0)?;
+    n = n + 1;
+  }
+  n = 4;
+  let rate_start = clock.monotonic_nanos().unwrap_or(-1);
+  while n < 64 {
+    follow(&mut reopened, &alice, &sub(n), 100)?;
+    n = n + 1;
+  }
+  verify(match follow(&mut reopened, &alice, &sub(64), 101) {
+    Err(ServiceError.RateLimited(wait)) => wait == 3599 && http_status(&ServiceError.RateLimited(wait)) == 429,
+    _ => false,
+  }, "61st new follow in one hour returns 429 and retry seconds")?;
+  let rate_end = clock.monotonic_nanos().unwrap_or(-1);
+  verify(rate_start >= 0 && rate_end > rate_start, "monotonic rate benchmark clock")?;
+  let rate_elapsed = rate_end - rate_start;
+  console.log(&"60 follows and 429 ns");
+  console.log(&rate_elapsed);
+  follow(&mut reopened, &alice, &sub(4), 101)?;
+  follow(&mut reopened, &bob, &sub(64), 101)?;
+  follow(&mut reopened, &alice, &sub(64), 3700)?;
+  close_service(reopened)?;
+  return Ok(true);
+}
+
+fn ids(items: &List<PostView>, index: Int) -> Int
+  intent "投稿 ID を照合する"
+  requires none
+  ensures none
+  effects none
+{
+  return match items.get(index) {
+    Some(post) => post.id,
+    None => 0,
+  };
+}
+
+fn fixture_post(id: Int, author: Int, created: Int) -> List<Value>
+  intent "段 2 の形式で実測用の公開投稿を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(id));
+  row.push(Value.IntVal(author));
+  row.push(Value.StrVal("benchmark"));
+  row.push(Value.IntVal(0));
+  row.push(Value.IntVal(created));
+  while row.len() < 11 {
+    row.push(Value.IntVal(0));
+  }
+  return row;
+}
+
+fn seed_rows() -> Result<Bool, DbError>
+  intent "2,000 フォローと、直近と窓外に各 2,000 投稿を実 DB に準備する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database("stage3-load", service_db_id())?;
+  let mut tx = begin_tx(&mut database)?;
+  let mut n = 1;
+  while n <= 2002 {
+    let mut profile = List.new();
+    profile.push(Value.BytesVal(sub(n)));
+    profile.push(Value.IntVal(n));
+    profile.push(Value.StrVal(handle(n)));
+    profile.push(Value.StrVal("Benchmark"));
+    profile.push(Value.IntVal(0));
+    profile.push(Value.IntVal(0));
+    rel_insert(&database, &mut tx, &"profiles", &profile)?;
+    n = n + 1;
+  }
+  n = 2;
+  while n <= 2001 {
+    let mut key = Bytes.new();
+    let mut count = 0;
+    while count < 16 {
+      let mut byte = 0;
+      if count == 7 {
+        byte = 1;
+      }
+      if count == 14 {
+        byte = n / 256;
+      }
+      if count == 15 {
+        byte = n % 256;
+      }
+      key.push(byte);
+      count = count + 1;
+    }
+    let mut edge = List.new();
+    edge.push(Value.BytesVal(key));
+    edge.push(Value.IntVal(1));
+    edge.push(Value.IntVal(n));
+    edge.push(Value.IntVal(0));
+    rel_insert(&database, &mut tx, &"follows", &edge)?;
+    rel_insert(&database, &mut tx, &"posts", &fixture_post(n, n, 604801 - n % 7))?;
+    rel_insert(&database, &mut tx, &"posts", &fixture_post(n + 2000, n, 0))?;
+    n = n + 1;
+  }
+  tx_commit(&mut tx, &mut database)?;
+  close_database(database)?;
+  return Ok(true);
+}
+
+pub fn seed_load() -> Int
+  intent "計測対象のデータを一度だけ作り、両方式で同じ DB を読む"
+  requires none
+  ensures none
+  effects console, fs
+{
+  match open_service("stage3-load", List.new(), 30, 3600) {
+    Ok(s) => {
+      if close_service(s).is_err() {
+        return 1;
+      }
+    }
+    Err(_) => {
+      return 2;
+    }
+  }
+  match seed_rows() {
+    Ok(_) => {
+      console.log(&"load fixture ok");
+      return 0;
+    }
+    Err(_) => {
+      console.log(&"cannot seed load fixture");
+      return 3;
+    }
+  }
+}
+
+fn load() -> Result<Bool, ServiceError>
+  intent "2,000 フォローの上限と 7 日ウィンドウでのページ取得を確認し、取得時間を出力する"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let mut service = open_service("stage3-load", List.new(), 30, 3600)?;
+  let viewer = sub(1);
+  let list = following(&mut service, &viewer)?;
+  verify(list.count == 2000 && status(follow(&mut service, &viewer, &sub(2002), 604801)) == 400, "2001st follow is rejected")?;
+  let start = clock.monotonic_nanos().unwrap_or(-1);
+  let first = home_timeline(&mut service, &viewer, 604801, None, 0)?;
+  let finish = clock.monotonic_nanos().unwrap_or(-1);
+  verify(start >= 0 && finish > start, "monotonic benchmark clock")?;
+  let elapsed = finish - start;
+  console.log(&"home first page ns");
+  console.log(&elapsed);
+  verify(first.page.items.len() == 20 && ids(&first.page.items, 0) == 1995 && first.page.next_cursor.is_some(), "default size and database tie-break at the follow limit")?;
+  let second = home_timeline(&mut service, &viewer, 604801, first.page.next_cursor, 1000)?;
+  verify(second.page.items.len() == 50 && second.page.next_cursor.is_some(), "requested size clamps at 50")?;
+  let outside = home_timeline(&mut service, &viewer, 604801, Some(cursor(1, 0)), 50)?;
+  verify(outside.page.items.len() == 0 && outside.page.next_cursor.is_none(), "cursor cannot widen the seven-day window")?;
+  close_service(service)?;
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "段 3 の機能試験と負荷試験を実行する"
+  requires none
+  ensures none
+  effects clock, console, fs, random, task.suspend
+{
+  if functional().is_err() {
+    console.log(&"stage3 functional failure");
+    return 1;
+  }
+  if load().is_err() {
+    console.log(&"stage3 load failure");
+    return 2;
+  }
+  console.log(&"stage3 ok");
+  return 0;
+}

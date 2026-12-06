@@ -9,7 +9,7 @@
 #   RUNE_AUTH_ROOT  sigil-rune-auth（sigil/ を含む）
 set -euo pipefail
 
-sigil=${SIGIL:-sigil}
+sigil=$(realpath -- "$(command -v "${SIGIL:-sigil}")")
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 stash_sha=860185225ca88beea5a1d45e6ebde94cc4c4162d
 rune_auth_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
@@ -55,18 +55,46 @@ for module in rune_auth rune_users rune_sessions rune_sessions_persistent; do
 done
 cp "$repo_root"/*.sigil "$root/"
 cp "$repo_root"/tests/stage2.sigil "$root/tests/"
-entry="$root/tests/stage2.sigil"
+if [[ ${1:-} == stage3 ]]; then
+  cp "$repo_root"/tests/stage3.sigil "$root/tests/"
+fi
 
-"$sigil" fmt --check "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$repo_root/tests/stage2.sigil"
-"$sigil" check --root "$root" "$entry"
-"$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out"
-"$sigil" build --root "$root" "$entry" main -o "$scratch/stage2"
-"$scratch/stage2" > "$scratch/native.out"
+run_stage() {
+  local stage=$1 entry="$root/tests/$1.sigil"
+  "$sigil" fmt --check "$repo_root/contract.sigil" "$repo_root/agora_service.sigil" "$repo_root/agora_auth.sigil" "$repo_root/tests/$stage.sigil"
+  "$sigil" check --root "$root" "$entry"
+  "$sigil" build --root "$root" "$entry" main -o "$scratch/$stage"
+  if [[ $stage == stage3 ]]; then
+    "$sigil" build --root "$root" "$entry" seed_load -o "$scratch/seed_load"
+    (cd "$scratch" && "$scratch/seed_load" > seed.out && diff -u <(printf 'load fixture ok\n0\n') seed.out)
+    (cd "$scratch" && "$sigil" run --root "$root" "$entry" main > evaluator.out)
+    mkdir "$scratch/native"
+    mv "$scratch/stage3-load" "$scratch/native/"
+    (cd "$scratch/native" && "$scratch/$stage" > "$scratch/native.out")
+    for mode in evaluator native; do
+      local report="$scratch/$mode.out"
+      local label
+      for label in "60 follows and 429 ns" "home first page ns"; do
+        if [[ $(sed -n '1p' "$report") != "$label" ]] || ! sed -n '2p' "$report" | grep -Eq '^[1-9][0-9]*$'; then
+          cat "$report" >&2
+          return 1
+        fi
+        printf '%s (%s) %s\n' "$label" "$mode" "$(sed -n '2p' "$report")"
+        sed -i '1,2d' "$report"
+      done
+    done
+  else
+    "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out"
+    "$scratch/$stage" > "$scratch/native.out"
+  fi
+  printf '%s ok\n0\n' "$stage" > "$scratch/expected.out"
+  diff -u "$scratch/expected.out" "$scratch/evaluator.out"
+  diff -u "$scratch/expected.out" "$scratch/native.out"
+  printf '%s ok (evaluator and native)\n' "$stage"
+}
 
-printf 'stage2 ok\n0\n' > "$scratch/expected.out"
-diff -u "$scratch/expected.out" "$scratch/evaluator.out"
-diff -u "$scratch/expected.out" "$scratch/native.out"
-printf 'stage2 ok (evaluator and native)\n'
-
-# 段 1 の契約が、段 2 の追加（公開コンストラクタ）の後も保たれている。
+if [[ ${1:-} == stage3 ]]; then
+  run_stage stage3
+fi
+run_stage stage2
 SIGIL="$sigil" "$repo_root/tests/stage1.sh"

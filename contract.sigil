@@ -16479,7 +16479,7 @@ fn find_post_index(store: &Store, post_id: Int) -> Int
   return -1;
 }
 
-fn is_blocked_by(store: &Store, blocker: Int, blocked: Int) -> Bool
+pub fn is_blocked_by(store: &Store, blocker: Int, blocked: Int) -> Bool
   intent "Return true if blocker has blocked blocked"
   requires none
   ensures none
@@ -16512,7 +16512,7 @@ fn has_block_between(store: &Store, a: Int, b: Int) -> Bool
   return is_blocked_by(&store, a, b) || is_blocked_by(&store, b, a);
 }
 
-fn is_following(store: &Store, follower: Int, followee: Int) -> Bool
+pub fn is_following(store: &Store, follower: Int, followee: Int) -> Bool
   intent "Return true if follower follows followee"
   requires none
   ensures none
@@ -16665,7 +16665,7 @@ fn record_audit(store: &mut Store, operator_subject: Int, action: String, target
   store.audit_logs.push(AuditLog { id: aid, operator_subject: operator_subject, action: action, target_id: target_id, reason: reason, created_at: created_at });
 }
 
-fn make_post_view(post: &Post) -> PostView
+pub fn make_post_view(post: &Post) -> PostView
   intent "Project a Post into a public PostView, returning a tombstone if deleted"
   requires none
   ensures none
@@ -17000,8 +17000,26 @@ pub fn suspend_account(store: &mut Store, actor: &Principal, time_source: &Clock
 
 // --- Follow & Block (graph_visibility: owner_only) ---
 
-pub fn follow_user(store: &mut Store, actor: &Principal, time_source: &Clock, target: Int) -> Result<Bool, ActionError>
-  intent "Idempotently follow another subject, enforcing self-follow, block, and follow limits"
+pub fn restore_follow(follower: Int, followee: Int, created_at: Int) -> Follow
+  intent "Rebuild a persisted follow edge"
+  requires none
+  ensures none
+  effects none
+{
+  return Follow { follower: follower, followee: followee, created_at: created_at };
+}
+
+pub fn restore_block(blocker: Int, blocked: Int, created_at: Int) -> Block
+  intent "Rebuild a persisted block edge"
+  requires none
+  ensures none
+  effects none
+{
+  return Block { blocker: blocker, blocked: blocked, created_at: created_at };
+}
+
+pub fn follow_allowed(store: &Store, actor: &Principal, target: Int) -> Result<Bool, ActionError>
+  intent "Return whether a new follow is allowed and needed"
   requires none
   ensures none
   effects none
@@ -17016,12 +17034,24 @@ pub fn follow_user(store: &mut Store, actor: &Principal, time_source: &Clock, ta
     return Err(ActionError.Rejected);
   }
   if is_following(&store, actor.subject, target) {
-    return Ok(true);
+    return Ok(false);
   }
   if following_count(&store, actor.subject) >= store.follow_limit {
     return Err(ActionError.LimitExceeded);
   }
-  store.follows.push(Follow { follower: actor.subject, followee: target, created_at: time_source.now });
+  return Ok(true);
+}
+
+pub fn follow_user(store: &mut Store, actor: &Principal, time_source: &Clock, target: Int) -> Result<Bool, ActionError>
+  intent "Idempotently follow another subject, enforcing self-follow, block, and follow limits"
+  requires none
+  ensures none
+  effects none
+{
+  if !follow_allowed(&store, &actor, target)? {
+    return Ok(true);
+  }
+  store.follows.push(restore_follow(actor.subject, target, time_source.now));
   emit_notification(&mut store, target, NotificationKind.Followed, actor.subject, 0, time_source.now);
   return Ok(true);
 }
@@ -17110,7 +17140,7 @@ pub fn block_user(store: &mut Store, actor: &Principal, time_source: &Clock, tar
   remove_follow_pair(&mut store, actor.subject, target);
   remove_follow_pair(&mut store, target, actor.subject);
   if !is_blocked_by(&store, actor.subject, target) {
-    store.blocks.push(Block { blocker: actor.subject, blocked: target, created_at: time_source.now });
+    store.blocks.push(restore_block(actor.subject, target, time_source.now));
   }
   return Ok(true);
 }
@@ -17544,7 +17574,16 @@ pub fn purge_expired_notifications(store: &mut Store, time_source: &Clock) -> In
 
 // --- Keyset pagination for timelines (DESC) and replies (ASC) ---
 
-fn clamp_page_size(limit: Int) -> Int
+pub fn empty_post_page() -> PostPage
+  intent "Create an empty page for an ordered timeline scan"
+  requires none
+  ensures none
+  effects none
+{
+  return PostPage { items: List.new(), next_cursor: None };
+}
+
+pub fn clamp_page_size(limit: Int) -> Int
   intent "Normalize requested page size to default 20 and maximum 50"
   requires none
   ensures none
@@ -17577,7 +17616,7 @@ fn comes_before_asc(a: &PostView, b: &PostView) -> Bool
   return a.created_at < b.created_at || (a.created_at == b.created_at && a.id < b.id);
 }
 
-fn passes_cursor_desc(view: &PostView, cur: &Option<Cursor>) -> Bool
+pub fn passes_cursor_desc(view: &PostView, cur: &Option<Cursor>) -> Bool
   intent "Check whether a post is strictly after a descending keyset cursor"
   requires none
   ensures none
@@ -17684,6 +17723,15 @@ fn paginate_views(candidates: List<PostView>, descending: Bool, limit: Int) -> P
     }
   }
   return PostPage { items: items, next_cursor: next_cur };
+}
+
+pub fn assemble_post_page(candidates: List<PostView>, limit: Int) -> PostPage
+  intent "Sort visible posts by descending keyset order and return a page"
+  requires none
+  ensures none
+  effects none
+{
+  return paginate_views(candidates, true, limit);
 }
 
 pub fn get_home_timeline(store: &Store, viewer: &Principal, time_source: &Clock, cur: Option<Cursor>, limit: Int) -> Result<PostPage, ActionError>

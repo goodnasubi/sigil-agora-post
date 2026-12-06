@@ -4,27 +4,47 @@ module agora_service
 
 use contract.ActionError;
 use contract.AuditLog;
+use contract.Cursor;
 use contract.DeleteReason;
+use contract.FollowListView;
 use contract.IdempotencyRecord;
 use contract.Post;
+use contract.PostPage;
 use contract.PostState;
 use contract.PostView;
 use contract.Principal;
 use contract.Store;
 use contract.anonymous;
+use contract.assemble_post_page;
+use contract.block_user;
 use contract.body_char_count;
+use contract.clamp_page_size;
 use contract.clock_snapshot;
 use contract.create_post_text;
+use contract.cursor;
 use contract.delete_post;
+use contract.empty_post_page;
+use contract.follow_allowed;
 use contract.force_delete_post;
+use contract.get_blocks;
+use contract.get_followers;
+use contract.get_following;
 use contract.get_post;
+use contract.is_blocked_by;
+use contract.is_following;
+use contract.make_post_view;
 use contract.new_store;
 use contract.normalize_body;
+use contract.passes_cursor_desc;
 use contract.principal;
 use contract.restore_audit;
+use contract.restore_block;
+use contract.restore_follow;
 use contract.restore_operation;
 use contract.restore_post;
 use contract.suspend_account;
+use contract.unblock_user;
+use contract.unfollow_user;
 use db.database.Database;
 use db.database.Tx;
 use db.database.begin_tx;
@@ -38,6 +58,7 @@ use db.relation.ScanOrder;
 use db.relation.column;
 use db.relation.rel_create_index;
 use db.relation.rel_create_table;
+use db.relation.rel_delete;
 use db.relation.rel_get;
 use db.relation.rel_insert;
 use db.relation.rel_replace;
@@ -58,7 +79,7 @@ use db.types.tag_str;
 //   - 判定: 契約の関数（本文の正規化・操作 ID の冪等・墓標・投稿者本人／運用者の権限）をそのまま呼ぶ。
 //     契約の `Store` は起動時に表から組み立て直し、成功した更新だけを表へ書き出す（書き込みの後ろ盾は表）。
 // 主体の対応: 契約の主体は正の `Int`、rune-auth の主体は 16 バイトの利用者 ID。プロフィールの表がこの対応を持つ。
-// 段 2 の範囲: 返信（親投稿）は段 4、フォロー・ブロック・反応・通知は段 3〜5 のため、この段では受け付けない。
+// 段 3: フォロー・ブロックを永続化し、タイムラインを取得時に組み立てる。
 
 pub enum ServiceError {
   Unauthenticated,
@@ -99,6 +120,7 @@ pub struct Service {
   post_limit: Int,
   post_window: Int,
   post_hits: List<RateEntry>,
+  follow_hits: List<RateEntry>,
 }
 
 pub fn profiles_table() -> String
@@ -643,10 +665,32 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   let operation_rows = scan_all(&mut service, &mut tx, &idempotency_table())?;
   let suspension_rows = scan_all(&mut service, &mut tx, &suspensions_table())?;
   let audit_rows = scan_all(&mut service, &mut tx, &audit_table())?;
+  let follows = scan_all(&mut service, &mut tx, &"follows")?;
+  let blocks = scan_all(&mut service, &mut tx, &"blocks")?;
   let profile_rows = scan_all(&mut service, &mut tx, &profiles_table())?;
   let _ = tx_rollback(&mut tx, &mut service.database);
 
   let mut store = new_store();
+  let mut edge = 0;
+  while edge < follows.len() {
+    match follows.get(edge) {
+      Some(row) => {
+        store.follows.push(restore_follow(int_column(&row, 1), int_column(&row, 2), int_column(&row, 3)));
+      }
+      None => {}
+    }
+    edge = edge + 1;
+  }
+  edge = 0;
+  while edge < blocks.len() {
+    match blocks.get(edge) {
+      Some(row) => {
+        store.blocks.push(restore_block(int_column(&row, 1), int_column(&row, 2), int_column(&row, 3)));
+      }
+      None => {}
+    }
+    edge = edge + 1;
+  }
   let mut i = 0;
   while i < post_rows.len() {
     match post_rows.get(i) {
@@ -725,7 +769,7 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     Ok(d) => Ok(d),
     Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
   };
-  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new() };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new() };
   let mut tx = begin(&mut service)?;
   let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
     Ok(f) => Ok(f),
@@ -735,6 +779,13 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     let _ = tx_rollback(&mut tx, &mut service.database);
   } else {
     create_all_tables(&mut service, &mut tx)?;
+  }
+  match migrate_social(&mut service) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = close_service(service);
+      return Err(e);
+    }
   }
   load_state(&mut service)?;
   return Ok(service);
@@ -1011,19 +1062,19 @@ fn principal_of(service: &mut Service, sub: &Bytes) -> Result<Principal, Service
   };
 }
 
-fn rate_remaining(service: &Service, subject: Int, now: Int) -> Int
+fn rate_remaining(hits: &List<RateEntry>, subject: Int, now: Int, window: Int, limit: Int) -> Int
   intent "窓の中で上限に達しているなら、窓が明けるまでの秒数を返す（達していなければ 0）"
   requires none
   ensures none
   effects none
 {
   let mut i = 0;
-  while i < service.post_hits.len() {
-    match service.post_hits.get(i) {
+  while i < hits.len() {
+    match hits.get(i) {
       Some(e) => {
         if e.subject == subject {
-          if now >= e.window_start && now - e.window_start < service.post_window && e.count >= service.post_limit {
-            return service.post_window - (now - e.window_start);
+          if now >= e.window_start && now - e.window_start < window && e.count >= limit {
+            return window - (now - e.window_start);
           }
           return 0;
         }
@@ -1035,18 +1086,18 @@ fn rate_remaining(service: &Service, subject: Int, now: Int) -> Int
   return 0;
 }
 
-fn rate_record(service: &mut Service, subject: Int, now: Int)
-  intent "新しい投稿 1 件を窓に数える。窓が明けていれば新しい窓を始める"
+fn rate_record(hits: &mut List<RateEntry>, subject: Int, now: Int, window: Int)
+  intent "新しい操作 1 件を窓に数える。窓が明けていれば新しい窓を始める"
   requires none
   ensures none
   effects none
 {
   let mut i = 0;
-  while i < service.post_hits.len() {
-    match service.post_hits.get_mut(i) {
+  while i < hits.len() {
+    match hits.get_mut(i) {
       Some(e) => {
         if e.subject == subject {
-          if now < e.window_start || now - e.window_start >= service.post_window {
+          if now < e.window_start || now - e.window_start >= window {
             e.window_start = now;
             e.count = 1;
           } else {
@@ -1059,7 +1110,7 @@ fn rate_record(service: &mut Service, subject: Int, now: Int)
     }
     i = i + 1;
   }
-  service.post_hits.push(RateEntry { subject: subject, window_start: now, count: 1 });
+  hits.push(RateEntry { subject: subject, window_start: now, count: 1 });
 }
 
 fn has_operation(store: &Store, subject: Int, operation_id: &String) -> Bool
@@ -1186,7 +1237,7 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
   let actor = principal_of(&mut service, &sub)?;
   let replay = has_operation(&service.store, actor.subject, &operation_id);
   if actor.subject > 0 && !replay {
-    let wait = rate_remaining(&service, actor.subject, now);
+    let wait = rate_remaining(&service.post_hits, actor.subject, now, service.post_window, service.post_limit);
     if wait > 0 {
       return Err(ServiceError.RateLimited(wait));
     }
@@ -1239,7 +1290,7 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
     }
   }
   commit(&mut service, &mut tx)?;
-  rate_record(&mut service, actor.subject, now);
+  rate_record(&mut service.post_hits, actor.subject, now, service.post_window);
   return Ok(post_id);
 }
 
@@ -1452,4 +1503,379 @@ pub fn suspend(service: &mut Service, sub: &Bytes, target_sub: &Bytes, reason: S
   }
   commit(&mut service, &mut tx2)?;
   return Ok(true);
+}
+
+// --- 段 3 の保存とソーシャルグラフ ---
+
+fn migrate_social(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "段 2 のデータを保ったまま、グラフ表と投稿の時刻索引を一度だけ同時に作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  match rel_table_exists(&service.database, &mut tx, &"follows") {
+    Ok(true) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Ok(true);
+    }
+    Ok(false) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut columns = List.new();
+  columns.push(column("pair", tag_bytes()));
+  columns.push(column("actor", tag_int()));
+  columns.push(column("target", tag_int()));
+  columns.push(column("created_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"follows", &columns, &"pair") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_table(&service.database, &mut tx, &"blocks", &columns, &"pair") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &"posts_created", &posts_table(), &"created_at", false) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &"posts_author", &posts_table(), &"author", false) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+fn pair_key(actor: Int, target: Int) -> Value
+  intent "二つの固定長主体番号から方向付きの主キーを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = operation_key(actor, &"");
+  key.extend(&operation_key(target, &""));
+  return Value.BytesVal(key);
+}
+
+fn add_edge(service: &mut Service, tx: &mut Tx, table: &String, actor: Int, target: Int, now: Int) -> Result<Bool, ServiceError>
+  intent "方向付きの関係を保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut row = List.new();
+  row.push(pair_key(actor, target));
+  row.push(Value.IntVal(actor));
+  row.push(Value.IntVal(target));
+  row.push(Value.IntVal(now));
+  return match rel_insert(&service.database, &mut tx, &table, &row) {
+    Ok(_) => Ok(true),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  };
+}
+
+fn remove_edge(service: &mut Service, tx: &mut Tx, table: &String, actor: Int, target: Int) -> Result<Bool, ServiceError>
+  intent "方向付きの関係があれば削除する"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_delete(&service.database, &mut tx, &table, &pair_key(actor, target)) {
+    Ok(removed) => Ok(removed),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  };
+}
+
+fn target_subject(service: &mut Service, sub: &Bytes) -> Result<Int, ServiceError>
+  intent "対象の主体番号を解決する。対象が存在しない場合の拒否も一様にする"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let found = read_profile(&mut service, &mut tx, &sub)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return match found {
+    Some(p) => Ok(p.subject),
+    None => Err(ServiceError.Forbidden),
+  };
+}
+
+pub fn follow(service: &mut Service, sub: &Bytes, target_sub: &Bytes, now: Int) -> Result<Bool, ServiceError>
+  intent "片方向のフォローを追加する。新規の成功だけを主体ごとに 60 件 / 3600 秒まで数える"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let target = target_subject(&mut service, &target_sub)?;
+  match follow_allowed(&service.store, &actor, target) {
+    Ok(false) => {
+      return Ok(true);
+    }
+    Ok(true) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let wait = rate_remaining(&service.follow_hits, actor.subject, now, 3600, 60);
+  if wait > 0 {
+    return Err(ServiceError.RateLimited(wait));
+  }
+  let mut tx = begin(&mut service)?;
+  add_edge(&mut service, &mut tx, &"follows", actor.subject, target, now)?;
+  commit(&mut service, &mut tx)?;
+  service.store.follows.push(restore_follow(actor.subject, target, now));
+  rate_record(&mut service.follow_hits, actor.subject, now, 3600);
+  return Ok(true);
+}
+
+pub fn unfollow(service: &mut Service, sub: &Bytes, target_sub: &Bytes) -> Result<Bool, ServiceError>
+  intent "片方向のフォローを冪等に解除する"
+  requires none
+  ensures none
+  effects fs
+{
+  let actor = principal_of(&mut service, &sub)?;
+  let target = target_subject(&mut service, &target_sub)?;
+  let mut tx = begin(&mut service)?;
+  match unfollow_user(&mut service.store, &actor, target) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(translate(e));
+    }
+  }
+  if !remove_edge(&mut service, &mut tx, &"follows", actor.subject, target)? {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(true);
+  }
+  return commit(&mut service, &mut tx);
+}
+
+pub fn block(service: &mut Service, sub: &Bytes, target_sub: &Bytes, now: Int) -> Result<Bool, ServiceError>
+  intent "ブロックを冪等に登録し、双方向のフォローを同じトランザクションで削除する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let target = target_subject(&mut service, &target_sub)?;
+  let present = is_blocked_by(&service.store, actor.subject, target);
+  let mut tx = begin(&mut service)?;
+  match block_user(&mut service.store, &actor, &clock_snapshot(now), target) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(translate(e));
+    }
+  }
+  if present {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(true);
+  }
+  add_edge(&mut service, &mut tx, &"blocks", actor.subject, target, now)?;
+  remove_edge(&mut service, &mut tx, &"follows", actor.subject, target)?;
+  remove_edge(&mut service, &mut tx, &"follows", target, actor.subject)?;
+  return commit(&mut service, &mut tx);
+}
+
+pub fn unblock(service: &mut Service, sub: &Bytes, target_sub: &Bytes) -> Result<Bool, ServiceError>
+  intent "ブロックを冪等に解除する。フォローは復元しない"
+  requires none
+  ensures none
+  effects fs
+{
+  let actor = principal_of(&mut service, &sub)?;
+  let target = target_subject(&mut service, &target_sub)?;
+  let mut tx = begin(&mut service)?;
+  match unblock_user(&mut service.store, &actor, target) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(translate(e));
+    }
+  }
+  if !remove_edge(&mut service, &mut tx, &"blocks", actor.subject, target)? {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(true);
+  }
+  return commit(&mut service, &mut tx);
+}
+
+pub fn following(service: &mut Service, sub: &Bytes) -> Result<FollowListView, ServiceError>
+  intent "認証済み主体本人のフォロー中の一覧と件数を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let viewer = principal_of(&mut service, &sub)?;
+  return match get_following(&service.store, &viewer, viewer.subject) {
+    Ok(list) => Ok(list),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+pub fn followers(service: &mut Service, sub: &Bytes) -> Result<FollowListView, ServiceError>
+  intent "認証済み主体本人のフォロワーの一覧と件数を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let viewer = principal_of(&mut service, &sub)?;
+  return match get_followers(&service.store, &viewer, viewer.subject) {
+    Ok(list) => Ok(list),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+pub fn blocks(service: &mut Service, sub: &Bytes) -> Result<List<Int>, ServiceError>
+  intent "認証済み主体本人のブロック一覧を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let viewer = principal_of(&mut service, &sub)?;
+  return match get_blocks(&service.store, &viewer) {
+    Ok(list) => Ok(list),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+// --- タイムライン ---
+
+pub struct Timeline {
+  page: PostPage,
+  cache_control: String,
+}
+
+pub fn home_timeline(service: &mut Service, sub: &Bytes, now: Int, after: Option<Cursor>, limit: Int) -> Result<Timeline, ServiceError>
+  intent "自分とフォロー中の主体の直近 7 日の投稿を取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  if viewer.subject <= 0 {
+    return Err(ServiceError.Forbidden);
+  }
+  let window_start = now - service.store.home_window_seconds;
+  let mut upper = now;
+  match &after {
+    Some(c) => {
+      if c.created_at < upper {
+        upper = c.created_at;
+      }
+    }
+    None => {}
+  }
+  let mut page = empty_post_page();
+  if upper < window_start {
+    return Ok(timeline_result(page));
+  }
+  let rows = timeline_rows(&mut service, &"posts_created", Value.IntVal(window_start), Value.IntVal(upper))?;
+  let size = clamp_page_size(limit);
+  let mut last = cursor(0, 0);
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let author = int_column(&row, 1);
+        let in_graph = author == viewer.subject || is_following(&service.store, viewer.subject, author);
+        if in_graph && !is_blocked_by(&service.store, viewer.subject, author) {
+          let view = make_post_view(&post_from_row(&row));
+          if passes_cursor_desc(&view, &after) {
+            if page.items.len() == size {
+              page.next_cursor = Some(last);
+              return Ok(timeline_result(page));
+            }
+            last = cursor(view.created_at, view.id);
+            page.items.push(view);
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(timeline_result(page));
+}
+
+pub fn subject_timeline(service: &mut Service, sub: &Option<Bytes>, target_sub: &Bytes, after: Option<Cursor>, limit: Int) -> Result<Timeline, ServiceError>
+  intent "公開の主体別一覧を読む。認証済みの場合は閲覧者自身のブロックを反映する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut viewer = 0;
+  match sub {
+    Some(id) => {
+      let actor = principal_of(&mut service, &id)?;
+      viewer = actor.subject;
+    }
+    None => {}
+  }
+  let target = target_subject(&mut service, &target_sub)?;
+  if is_blocked_by(&service.store, viewer, target) {
+    return Ok(timeline_result(empty_post_page()));
+  }
+  let rows = timeline_rows(&mut service, &"posts_author", Value.IntVal(target), Value.IntVal(target))?;
+  let mut candidates = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let view = make_post_view(&post_from_row(&row));
+        if passes_cursor_desc(&view, &after) {
+          candidates.push(view);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(timeline_result(assemble_post_page(candidates, limit)));
+}
+
+fn timeline_result(page: PostPage) -> Timeline
+  intent "閲覧者ごとの応答が共有キャッシュに保存されないようにする"
+  requires none
+  ensures none
+  effects none
+{
+  return Timeline { page: page, cache_control: "private, no-store" };
+}
+
+fn timeline_rows(service: &mut Service, index: &String, lower: Value, upper: Value) -> Result<List<List<Value>>, ServiceError>
+  intent "索引の範囲を降順で読む。同じ索引値の投稿は ID の降順で返る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  let rows = match rel_scan_index(&service.database, &mut tx, &index, &Some(lower), &Some(upper), &ScanOrder.Desc, -1) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  }?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return Ok(rows);
 }
