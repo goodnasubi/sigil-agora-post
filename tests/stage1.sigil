@@ -1,0 +1,1341 @@
+module tests.stage1
+  targets server
+  trust none
+
+use contract.ActionError;
+use contract.BodyError;
+use contract.DeleteReason;
+use contract.NotificationKind;
+use contract.anonymous;
+use contract.block_user;
+use contract.body_char_count;
+use contract.clock_snapshot;
+use contract.create_post;
+use contract.create_post_text;
+use contract.cursor;
+use contract.delete_post;
+use contract.follow_user;
+use contract.force_delete_post;
+use contract.get_blocks;
+use contract.get_followers;
+use contract.get_following;
+use contract.get_home_timeline;
+use contract.get_post;
+use contract.get_post_likers;
+use contract.get_replies;
+use contract.get_user_posts;
+use contract.hide_reply;
+use contract.like_post;
+use contract.list_notifications;
+use contract.mark_notification_read;
+use contract.mark_notifications_read_until;
+use contract.new_store;
+use contract.new_store_with_limits;
+use contract.normalize_body;
+use contract.normalize_body_bytes;
+use contract.principal;
+use contract.purge_expired_notifications;
+use contract.reconcile_like_count;
+use contract.suspend_account;
+use contract.unblock_user;
+use contract.unfollow_user;
+use contract.unlike_post;
+use contract.unread_notification_count;
+
+fn expect(ok: Bool, message: String) -> Int
+  intent "Report a failing contract check and count it"
+  requires none
+  ensures none
+  effects console
+{
+  if ok {
+    return 0;
+  }
+  console.log(&message);
+  return 1;
+}
+
+fn is_body_err(res: &Result<String, BodyError>, expected: BodyError) -> Bool
+  intent "Check whether a normalize_body result matches a specific BodyError"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    Ok(_) => false,
+    Err(e) => match e.clone() {
+      BodyError.InvalidUtf8 => match expected {
+        BodyError.InvalidUtf8 => true,
+        _ => false,
+      },
+      BodyError.ControlChar => match expected {
+        BodyError.ControlChar => true,
+        _ => false,
+      },
+      BodyError.Empty => match expected {
+        BodyError.Empty => true,
+        _ => false,
+      },
+      BodyError.TooLong => match expected {
+        BodyError.TooLong => true,
+        _ => false,
+      },
+    },
+  };
+}
+
+fn is_action_err_int(res: &Result<Int, ActionError>, expected: ActionError) -> Bool
+  intent "Check whether a Result<Int, ActionError> matches a specific ActionError"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    Ok(_) => false,
+    Err(e) => same_action_err(e.clone(), expected),
+  };
+}
+
+fn is_action_err_bool(res: &Result<Bool, ActionError>, expected: ActionError) -> Bool
+  intent "Check whether a Result<Bool, ActionError> matches a specific ActionError"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    Ok(_) => false,
+    Err(e) => same_action_err(e.clone(), expected),
+  };
+}
+
+fn same_action_err(a: ActionError, b: ActionError) -> Bool
+  intent "Compare two ActionError variants for equality"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    ActionError.Unauthorized => match b {
+      ActionError.Unauthorized => true,
+      _ => false,
+    },
+    ActionError.Rejected => match b {
+      ActionError.Rejected => true,
+      _ => false,
+    },
+    ActionError.InvalidInput => match b {
+      ActionError.InvalidInput => true,
+      _ => false,
+    },
+    ActionError.Conflict => match b {
+      ActionError.Conflict => true,
+      _ => false,
+    },
+    ActionError.NotFound => match b {
+      ActionError.NotFound => true,
+      _ => false,
+    },
+    ActionError.LimitExceeded => match b {
+      ActionError.LimitExceeded => true,
+      _ => false,
+    },
+  };
+}
+
+fn is_notif_kind(a: NotificationKind, b: NotificationKind) -> Bool
+  intent "Compare two NotificationKind variants for equality"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    NotificationKind.Followed => match b {
+      NotificationKind.Followed => true,
+      _ => false,
+    },
+    NotificationKind.Liked => match b {
+      NotificationKind.Liked => true,
+      _ => false,
+    },
+    NotificationKind.Replied => match b {
+      NotificationKind.Replied => true,
+      _ => false,
+    },
+  };
+}
+
+fn bulk_op_id(n: Int) -> String
+  intent "Format a small non-negative integer as a unique operation ID string"
+  requires n >= 0 && n < 100
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(98);
+  b.push(45);
+  b.push(48 + n / 10);
+  b.push(48 + n % 10);
+  return match b.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "b-00",
+  };
+}
+
+fn unwrap_id(res: Result<Int, ActionError>) -> Int
+  intent "Extract a created post ID or return 0 on error"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    Ok(id) => id,
+    Err(_) => 0,
+  };
+}
+
+fn test_body_normalization() -> Int
+  intent "Verify UTF-8 validation, control char rejection, NFC normalization, and 500 codepoint limit"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+
+  // Valid text with LF (0x0A) and TAB (0x09), plus literal HTML (not interpreted)
+  let mut valid_bytes = Bytes.new();
+  valid_bytes.push(60);
+  valid_bytes.push(98);
+  valid_bytes.push(62);
+  valid_bytes.push(9);
+  valid_bytes.push(10);
+  valid_bytes.push(111);
+  valid_bytes.push(107);
+  match normalize_body_bytes(&valid_bytes, false) {
+    Ok(s) => {
+      failures = failures + expect(body_char_count(&s) == 7, "valid html+tab+lf count");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "valid html+tab+lf accepted");
+    }
+  }
+
+  // Empty and whitespace-only rejected without attachments, allowed with attachments
+  let empty = "";
+  let ws = "   ";
+  let r_empty = normalize_body(&empty, false);
+  failures = failures + expect(is_body_err(&r_empty, BodyError.Empty), "empty body without attachment rejected");
+  let r_ws = normalize_body(&ws, false);
+  failures = failures + expect(is_body_err(&r_ws, BodyError.Empty), "whitespace body without attachment rejected");
+  match normalize_body(&empty, true) {
+    Ok(s) => {
+      failures = failures + expect(body_char_count(&s) == 0, "empty body with attachment allowed");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "empty body with attachment accepted");
+    }
+  }
+
+  // Forbidden control characters: NUL (0x00), CR (0x0D), DEL (0x7F), C1 (U+0085 = 0xC2 0x85)
+  let mut nul_b = Bytes.new();
+  nul_b.push(97);
+  nul_b.push(0);
+  let r_nul = normalize_body_bytes(&nul_b, false);
+  failures = failures + expect(is_body_err(&r_nul, BodyError.ControlChar), "NUL control char rejected");
+
+  let mut cr_b = Bytes.new();
+  cr_b.push(97);
+  cr_b.push(13);
+  cr_b.push(10);
+  let r_cr = normalize_body_bytes(&cr_b, false);
+  failures = failures + expect(is_body_err(&r_cr, BodyError.ControlChar), "CR control char rejected");
+
+  let mut del_b = Bytes.new();
+  del_b.push(97);
+  del_b.push(127);
+  let r_del = normalize_body_bytes(&del_b, false);
+  failures = failures + expect(is_body_err(&r_del, BodyError.ControlChar), "DEL control char rejected");
+
+  let mut c1_b = Bytes.new();
+  c1_b.push(97);
+  c1_b.push(194);
+  c1_b.push(133);
+  let r_c1 = normalize_body_bytes(&c1_b, false);
+  failures = failures + expect(is_body_err(&r_c1, BodyError.ControlChar), "C1 control char rejected");
+
+  // Invalid UTF-8 sequences: lone continuation, overlong 2-byte, surrogate U+D800, > U+10FFFF
+  let mut lone_cont = Bytes.new();
+  lone_cont.push(128);
+  let r_lone = normalize_body_bytes(&lone_cont, false);
+  failures = failures + expect(is_body_err(&r_lone, BodyError.InvalidUtf8), "lone continuation rejected");
+
+  let mut overlong = Bytes.new();
+  overlong.push(192);
+  overlong.push(175);
+  let r_over = normalize_body_bytes(&overlong, false);
+  failures = failures + expect(is_body_err(&r_over, BodyError.InvalidUtf8), "overlong utf8 rejected");
+
+  let mut surrogate = Bytes.new();
+  surrogate.push(237);
+  surrogate.push(160);
+  surrogate.push(128);
+  let r_surr = normalize_body_bytes(&surrogate, false);
+  failures = failures + expect(is_body_err(&r_surr, BodyError.InvalidUtf8), "surrogate utf8 rejected");
+
+  let mut above_max = Bytes.new();
+  above_max.push(244);
+  above_max.push(144);
+  above_max.push(128);
+  above_max.push(128);
+  let r_above = normalize_body_bytes(&above_max, false);
+  failures = failures + expect(is_body_err(&r_above, BodyError.InvalidUtf8), "codepoint above U+10FFFF rejected");
+
+  // NFC normalization: Hiragana か (E3 81 8B) + U+3099 (E3 82 99) -> が (E3 81 8C)
+  let mut kana_nfd = Bytes.new();
+  kana_nfd.push(227);
+  kana_nfd.push(129);
+  kana_nfd.push(139);
+  kana_nfd.push(227);
+  kana_nfd.push(130);
+  kana_nfd.push(153);
+  let mut kana_nfc = Bytes.new();
+  kana_nfc.push(227);
+  kana_nfc.push(129);
+  kana_nfc.push(140);
+  match normalize_body_bytes(&kana_nfd, false) {
+    Ok(s_nfd) => {
+      match normalize_body_bytes(&kana_nfc, false) {
+        Ok(s_nfc) => {
+          failures = failures + expect(s_nfd == s_nfc && body_char_count(&s_nfd) == 1, "kana NFD normalizes to NFC");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "kana NFC accepted");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "kana NFD accepted");
+    }
+  }
+
+  // NFC canonical ordering: c (0x63) + U+0301 (CC 81, CCC 230) + U+0327 (CC A7, CCC 202)
+  // Reorders to c + U+0327 + U+0301 -> ç (U+00E7) + U+0301 -> ḉ (U+1E09: E1 B8 89) = 1 code point
+  let mut ord_b = Bytes.new();
+  ord_b.push(99);
+  ord_b.push(204);
+  ord_b.push(129);
+  ord_b.push(204);
+  ord_b.push(167);
+  match normalize_body_bytes(&ord_b, false) {
+    Ok(s) => {
+      let b = s.as_bytes();
+      let b0 = match b.get(0) {
+        Some(v) => v + 0,
+        None => -1,
+      };
+      let b1 = match b.get(1) {
+        Some(v) => v + 0,
+        None => -1,
+      };
+      let b2 = match b.get(2) {
+        Some(v) => v + 0,
+        None => -1,
+      };
+      failures = failures + expect(body_char_count(&s) == 1 && b0 == 225 && b1 == 184 && b2 == 137, "canonical ordering + composition");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "canonical ordering accepted");
+    }
+  }
+
+  // Hangul L (U+1100: E1 84 80) + V (U+1161: E1 85 A1) + T (U+11A8: E1 86 A8) -> 각 (1 code point)
+  let mut hangul = Bytes.new();
+  hangul.push(225);
+  hangul.push(132);
+  hangul.push(128);
+  hangul.push(225);
+  hangul.push(133);
+  hangul.push(161);
+  hangul.push(225);
+  hangul.push(134);
+  hangul.push(168);
+  match normalize_body_bytes(&hangul, false) {
+    Ok(s) => {
+      failures = failures + expect(body_char_count(&s) == 1, "hangul LVT composes to 1 codepoint");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "hangul LVT accepted");
+    }
+  }
+
+  // 500 codepoint boundary AFTER NFC normalization:
+  // 500 x (e + U+0301) = 1000 raw codepoints -> 500 composed é -> ACCEPTED
+  let mut nfd_500 = Bytes.new();
+  let mut i = 0;
+  while i < 500 {
+    nfd_500.push(101);
+    nfd_500.push(204);
+    nfd_500.push(129);
+    i = i + 1;
+  }
+  match normalize_body_bytes(&nfd_500, false) {
+    Ok(s) => {
+      failures = failures + expect(body_char_count(&s) == 500, "500 NFD pairs normalize to 500 codepoints and pass");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "500 NFD pairs accepted after NFC");
+    }
+  }
+
+  // 501 codepoints -> REJECTED with TooLong
+  let mut raw_501 = Bytes.new();
+  let mut j = 0;
+  while j < 501 {
+    raw_501.push(97);
+    j = j + 1;
+  }
+  let r_501 = normalize_body_bytes(&raw_501, false);
+  failures = failures + expect(is_body_err(&r_501, BodyError.TooLong), "501 codepoints rejected as TooLong");
+
+  // Singleton canonical decomposition: U+212B (Å, E2 84 AB) -> U+00C5 (Å, C3 85)
+  let mut angstrom = Bytes.new();
+  angstrom.push(226);
+  angstrom.push(132);
+  angstrom.push(171);
+  let mut aring = Bytes.new();
+  aring.push(195);
+  aring.push(133);
+  match normalize_body_bytes(&angstrom, false) {
+    Ok(s_ang) => {
+      match normalize_body_bytes(&aring, false) {
+        Ok(s_ar) => {
+          failures = failures + expect(s_ang == s_ar && body_char_count(&s_ang) == 1, "U+212B normalizes to U+00C5");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "U+00C5 accepted");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+212B accepted");
+    }
+  }
+
+  // Canonical decomposition expansion: 500 x U+0344 (CD 84) -> 1000 codepoints in NFC -> TooLong
+  let mut u0344_500 = Bytes.new();
+  let mut k = 0;
+  while k < 500 {
+    u0344_500.push(205);
+    u0344_500.push(132);
+    k = k + 1;
+  }
+  let r_u0344 = normalize_body_bytes(&u0344_500, false);
+  failures = failures + expect(is_body_err(&r_u0344, BodyError.TooLong), "500 x U+0344 expands to 1000 codepoints in NFC and is rejected as TooLong");
+
+  // Precomposed + lower-CCC combining mark: U+00C5 (Å, C3 85) + U+0323 (CC A3, CCC 220)
+  // decomposes to A + U+030A(230) + U+0323(220) -> reorders -> recomposes to U+1EA0 (E1 BA A0) + U+030A (CC 8A)
+  let mut aring_dot = Bytes.new();
+  aring_dot.push(195);
+  aring_dot.push(133);
+  aring_dot.push(204);
+  aring_dot.push(163);
+  let mut adot_ring = Bytes.new();
+  adot_ring.push(225);
+  adot_ring.push(186);
+  adot_ring.push(160);
+  adot_ring.push(204);
+  adot_ring.push(138);
+  match normalize_body_bytes(&aring_dot, false) {
+    Ok(s1) => {
+      match normalize_body_bytes(&adot_ring, false) {
+        Ok(s2) => {
+          failures = failures + expect(s1 == s2 && body_char_count(&s1) == 2, "U+00C5 + U+0323 decomposes, reorders, and recomposes to U+1EA0 + U+030A");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "U+1EA0 + U+030A accepted");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+00C5 + U+0323 accepted");
+    }
+  }
+
+  // Composition exclusion: U+0958 (Devanagari Qa, E0 A5 98) decomposes to U+0915 + U+093C (2 codepoints in NFC)
+  let mut qa = Bytes.new();
+  qa.push(224);
+  qa.push(165);
+  qa.push(152);
+  match normalize_body_bytes(&qa, false) {
+    Ok(s_qa) => {
+      failures = failures + expect(body_char_count(&s_qa) == 2, "composition exclusion U+0958 stays 2 codepoints in NFC");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+0958 accepted");
+    }
+  }
+
+  return failures;
+}
+
+fn test_posts_tombstone_idempotency() -> Int
+  intent "Verify post creation, opaque IDs, operation ID idempotency, edit:none, tombstone, and operator moderation"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  let mut store = new_store();
+  let anon = anonymous();
+  let uninvited = principal(10, false, false);
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let op = principal(99, false, true);
+  let t1 = clock_snapshot(1000);
+  let t2 = clock_snapshot(1010);
+
+  // Invite-only gate: anonymous and uninvited cannot post
+  let r_anon = create_post_text(&mut store, &anon, &t1, "op-a", "hello", 0, 0);
+  failures = failures + expect(is_action_err_int(&r_anon, ActionError.Unauthorized), "anonymous post rejected");
+  let r_uninv = create_post_text(&mut store, &uninvited, &t1, "op-u", "hello", 0, 0);
+  failures = failures + expect(is_action_err_int(&r_uninv, ActionError.Unauthorized), "uninvited post rejected");
+
+  // Empty operation_id and attachment > 4 rejected
+  let r_noop = create_post_text(&mut store, &alice, &t1, "", "hello", 0, 0);
+  failures = failures + expect(is_action_err_int(&r_noop, ActionError.InvalidInput), "empty operation_id rejected");
+  let r_att = create_post_text(&mut store, &alice, &t1, "op-att", "hello", 0, 5);
+  failures = failures + expect(is_action_err_int(&r_att, ActionError.InvalidInput), "attachment_count > 4 rejected");
+
+  // Idempotency: NFD body on first send, NFC equivalent on retry with same (actor, op_id) -> same post ID
+  let mut nfd_e = Bytes.new();
+  nfd_e.push(101);
+  nfd_e.push(204);
+  nfd_e.push(129);
+  let mut nfc_e = Bytes.new();
+  nfc_e.push(195);
+  nfc_e.push(169);
+  let p1 = unwrap_id(create_post(&mut store, &alice, &t1, "op-1", &nfd_e, 0, 0));
+  let p1_retry = unwrap_id(create_post(&mut store, &alice, &t2, "op-1", &nfc_e, 0, 0));
+  failures = failures + expect(p1 > 0 && p1 == p1_retry, "same actor+op_id+NFC-equivalent body returns same post ID");
+
+  // Idempotency: U+212B (Å) vs U+00C5 (Å) with same (actor, op_id) -> same post ID (not Conflict)
+  let mut angstrom_body = Bytes.new();
+  angstrom_body.push(226);
+  angstrom_body.push(132);
+  angstrom_body.push(171);
+  let mut aring_body = Bytes.new();
+  aring_body.push(195);
+  aring_body.push(133);
+  let p_ang = unwrap_id(create_post(&mut store, &alice, &t1, "op-ang", &angstrom_body, 0, 0));
+  let p_ang_retry = unwrap_id(create_post(&mut store, &alice, &t2, "op-ang", &aring_body, 0, 0));
+  failures = failures + expect(p_ang > 0 && p_ang == p_ang_retry, "U+212B and U+00C5 are idempotency-equivalent");
+
+  // Same actor + same op_id + different content -> Conflict
+  let r_conflict = create_post_text(&mut store, &alice, &t2, "op-1", "different body", 0, 0);
+  failures = failures + expect(is_action_err_int(&r_conflict, ActionError.Conflict), "same actor+op_id+different body returns Conflict");
+
+  // Different actor + same op_id -> distinct opaque post ID
+  let p2 = unwrap_id(create_post_text(&mut store, &bob, &t1, "op-1", "bob post", 0, 0));
+  failures = failures + expect(p2 > 0 && p2 != p1 && p2 != p1 + 1, "different actor+same op_id gets distinct opaque ID");
+
+  // Like p1 before deleting, then test tombstone
+  match like_post(&mut store, &bob, &t1, p1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "bob likes p1 before delete");
+    }
+  }
+  failures = failures + expect(reconcile_like_count(&store, p1), "like count reconciled before delete");
+
+  // Non-author cannot delete p1
+  let r_other_del = delete_post(&mut store, &bob, &t2, p1);
+  failures = failures + expect(is_action_err_bool(&r_other_del, ActionError.Rejected), "non-author cannot delete post");
+
+  // Author deletes p1 -> Published -> Deleted (terminal)
+  match delete_post(&mut store, &alice, &t2, p1) {
+    Ok(ok) => {
+      failures = failures + expect(ok, "author deletes own post");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "author delete succeeds");
+    }
+  }
+  // Second delete is rejected (terminal state, cannot be undone or re-deleted)
+  let r_del2 = delete_post(&mut store, &alice, &t2, p1);
+  failures = failures + expect(is_action_err_bool(&r_del2, ActionError.Rejected), "second delete rejected");
+
+  // Anonymous viewer sees tombstone with erased body, attachment_count=0, like_count=0, preserved metadata
+  match get_post(&store, &anon, p1) {
+    Ok(v) => {
+      failures = failures + expect(v.is_tombstone && v.body == "" && v.attachment_count == 0 && v.like_count == 0 && v.author == 1 && v.created_at == 1000, "tombstone preserves metadata and erases body/attachments/likes");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "anonymous can read tombstone");
+    }
+  }
+  failures = failures + expect(reconcile_like_count(&store, p1), "like count reconciled to 0 after delete");
+
+  // Late reaction and late reply to deleted post are rejected
+  let r_late_like = like_post(&mut store, &bob, &t2, p1);
+  failures = failures + expect(is_action_err_bool(&r_late_like, ActionError.Rejected), "late like on tombstone rejected");
+  let r_late_unlike = unlike_post(&mut store, &bob, p1);
+  failures = failures + expect(is_action_err_bool(&r_late_unlike, ActionError.Rejected), "late unlike on tombstone rejected");
+  let r_late_reply = create_post_text(&mut store, &bob, &t2, "op-late-reply", "late reply", p1, 0);
+  failures = failures + expect(is_action_err_int(&r_late_reply, ActionError.Rejected), "late reply on tombstone rejected");
+
+  // Correction under edit:none is delete + repost with a new op_id
+  let p1_repost = unwrap_id(create_post_text(&mut store, &alice, &t2, "op-1-repost", "corrected", 0, 0));
+  failures = failures + expect(p1_repost > 0 && p1_repost != p1, "edit:none correction via delete+repost");
+
+  // Operator force delete & account suspension + audit logs
+  let r_nonop_fdel = force_delete_post(&mut store, &alice, &t2, p2, DeleteReason.Spam);
+  failures = failures + expect(is_action_err_bool(&r_nonop_fdel, ActionError.Unauthorized), "non-operator force delete rejected");
+  let r_bad_reason = force_delete_post(&mut store, &op, &t2, p2, DeleteReason.NotDeleted);
+  failures = failures + expect(is_action_err_bool(&r_bad_reason, ActionError.InvalidInput), "force delete with NotDeleted reason rejected");
+  match force_delete_post(&mut store, &op, &t2, p2, DeleteReason.Spam) {
+    Ok(ok) => {
+      failures = failures + expect(ok, "operator force delete succeeds");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "operator force delete ok");
+    }
+  }
+  match suspend_account(&mut store, &op, &t2, 2, "spam account") {
+    Ok(ok) => {
+      failures = failures + expect(ok, "operator suspends bob");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "operator suspend ok");
+    }
+  }
+  let r_susp_post = create_post_text(&mut store, &bob, &t2, "op-susp", "should fail", 0, 0);
+  failures = failures + expect(is_action_err_int(&r_susp_post, ActionError.Unauthorized), "suspended user cannot post");
+  failures = failures + expect(store.audit_logs.len() == 2, "operator moderation recorded in audit logs");
+
+  return failures;
+}
+
+fn test_follow_and_block() -> Int
+  intent "Verify idempotent follow/unfollow, follow limit, graph_visibility:owner_only, and block effects"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  let mut store = new_store_with_limits(2, 604800, 7776000);
+  let anon = anonymous();
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let carol = principal(3, true, false);
+  let dave = principal(4, true, false);
+  let t1 = clock_snapshot(2000);
+  let t2 = clock_snapshot(2010);
+
+  // Self-follow rejected
+  let r_self = follow_user(&mut store, &alice, &t1, 1);
+  failures = failures + expect(is_action_err_bool(&r_self, ActionError.Rejected), "self-follow rejected");
+
+  // Idempotent follow & follow limit = 2
+  match follow_user(&mut store, &alice, &t1, 2) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice follows bob");
+    }
+  }
+  match follow_user(&mut store, &alice, &t1, 2) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice idempotent follow bob");
+    }
+  }
+  match follow_user(&mut store, &alice, &t1, 3) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice follows carol");
+    }
+  }
+  let r_lim = follow_user(&mut store, &alice, &t1, 4);
+  failures = failures + expect(is_action_err_bool(&r_lim, ActionError.LimitExceeded), "follow limit enforced");
+
+  // Bob also follows Alice
+  match follow_user(&mut store, &bob, &t1, 1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "bob follows alice");
+    }
+  }
+
+  // graph_visibility: owner_only -> owner sees following/followers, others & anonymous get Unauthorized
+  match get_following(&store, &alice, 1) {
+    Ok(v) => {
+      failures = failures + expect(v.count == 2 && v.subjects.len() == 2, "owner sees own following list and count");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "owner get_following succeeds");
+    }
+  }
+  match get_followers(&store, &alice, 1) {
+    Ok(v) => {
+      failures = failures + expect(v.count == 1, "owner sees own followers list and count");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "owner get_followers succeeds");
+    }
+  }
+  match get_following(&store, &bob, 1) {
+    Ok(_) => {
+      failures = failures + expect(false, "non-owner cannot see alice following");
+    }
+    Err(e) => {
+      failures = failures + expect(same_action_err(e, ActionError.Unauthorized), "non-owner get_following unauthorized");
+    }
+  }
+  match get_followers(&store, &anon, 1) {
+    Ok(_) => {
+      failures = failures + expect(false, "anonymous cannot see alice followers");
+    }
+    Err(e) => {
+      failures = failures + expect(same_action_err(e, ActionError.Unauthorized), "anonymous get_followers unauthorized");
+    }
+  }
+
+  // Create posts before block to verify timeline & reply & reaction filtering
+  let alice_post = unwrap_id(create_post_text(&mut store, &alice, &t1, "a-p1", "alice post", 0, 0));
+  let bob_post = unwrap_id(create_post_text(&mut store, &bob, &t1, "b-p1", "bob post", 0, 0));
+  let bob_reply = unwrap_id(create_post_text(&mut store, &bob, &t1, "b-r1", "bob reply", alice_post, 0));
+  failures = failures + expect(alice_post > 0 && bob_post > 0 && bob_reply > 0, "posts created before block");
+
+  // Alice blocks Bob (idempotent)
+  match block_user(&mut store, &alice, &t2, 2) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice blocks bob");
+    }
+  }
+  match block_user(&mut store, &alice, &t2, 2) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice idempotent block bob");
+    }
+  }
+
+  // Bidirectional follows removed
+  match get_following(&store, &alice, 1) {
+    Ok(v) => {
+      failures = failures + expect(v.count == 1, "block removed alice->bob follow");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice get_following after block");
+    }
+  }
+  match get_following(&store, &bob, 2) {
+    Ok(v) => {
+      failures = failures + expect(v.count == 0, "block removed bob->alice follow");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "bob get_following after block");
+    }
+  }
+
+  // Future follows rejected in both directions
+  let r_f1 = follow_user(&mut store, &bob, &t2, 1);
+  let r_f2 = follow_user(&mut store, &alice, &t2, 2);
+  failures = failures + expect(is_action_err_bool(&r_f1, ActionError.Rejected) && is_action_err_bool(&r_f2, ActionError.Rejected), "follows rejected in both directions while blocked");
+
+  // Blocked Bob cannot reply to or like/unlike Alice's post (uniform Rejected)
+  let r_breply = create_post_text(&mut store, &bob, &t2, "b-r2", "blocked reply", alice_post, 0);
+  let r_blike = like_post(&mut store, &bob, &t2, alice_post);
+  let r_bunlike = unlike_post(&mut store, &bob, alice_post);
+  failures = failures + expect(is_action_err_int(&r_breply, ActionError.Rejected) && is_action_err_bool(&r_blike, ActionError.Rejected) && is_action_err_bool(&r_bunlike, ActionError.Rejected), "blocked user reply/like/unlike uniformly rejected");
+
+  // Alice's home timeline, user posts(Bob), replies, and notifications exclude Bob
+  match get_home_timeline(&store, &alice, &t2, None, 20) {
+    Ok(page) => {
+      failures = failures + expect(page.items.len() == 1, "alice home excludes bob post and reply");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice home timeline ok");
+    }
+  }
+  match get_user_posts(&store, &alice, 2, None, 20) {
+    Ok(page) => {
+      failures = failures + expect(page.items.len() == 0, "alice viewing bob posts returns empty");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice get_user_posts(bob) ok");
+    }
+  }
+  match get_replies(&store, &alice, alice_post, None, 20) {
+    Ok(page) => {
+      failures = failures + expect(page.items.len() == 0, "alice replies view excludes blocked bob reply");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice get_replies ok");
+    }
+  }
+  match list_notifications(&store, &alice, &t2) {
+    Ok(notifs) => {
+      failures = failures + expect(notifs.len() == 0, "alice notifications exclude blocked bob");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice notifications ok");
+    }
+  }
+
+  // Block list visible only to owner
+  match get_blocks(&store, &alice) {
+    Ok(bs) => {
+      failures = failures + expect(bs.len() == 1, "alice sees own block list");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "alice get_blocks ok");
+    }
+  }
+  match get_blocks(&store, &anon) {
+    Ok(_) => {
+      failures = failures + expect(false, "anonymous get_blocks rejected");
+    }
+    Err(e) => {
+      failures = failures + expect(same_action_err(e, ActionError.Unauthorized), "anonymous get_blocks unauthorized");
+    }
+  }
+
+  // Unblock restores follow & unfollow idempotency
+  match unblock_user(&mut store, &alice, 2) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "alice unblocks bob");
+    }
+  }
+  match follow_user(&mut store, &bob, &t2, 1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "bob can follow alice after unblock");
+    }
+  }
+  match unfollow_user(&mut store, &bob, 1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "bob unfollows alice");
+    }
+  }
+  match unfollow_user(&mut store, &bob, 1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "bob idempotent unfollow alice");
+    }
+  }
+
+  // Avoid unused variable warning for carol/dave
+  let _ = carol.subject + dave.subject;
+
+  return failures;
+}
+
+fn test_reactions() -> Int
+  intent "Verify idempotent like/unlike, denormalized count reconciliation, self-like, and liker visibility"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  let mut store = new_store();
+  let anon = anonymous();
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let carol = principal(3, true, false);
+  let op = principal(99, false, true);
+  let t1 = clock_snapshot(3000);
+
+  let p1 = unwrap_id(create_post_text(&mut store, &alice, &t1, "r-p1", "react target", 0, 0));
+
+  // Self-like is allowed, increments count, generates NO notification
+  match like_post(&mut store, &alice, &t1, p1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "self-like allowed");
+    }
+  }
+  match like_post(&mut store, &alice, &t1, p1) {
+    Ok(_) => {}
+    Err(_) => {
+      failures = failures + expect(false, "duplicate self-like idempotent");
+    }
+  }
+  match get_post(&store, &anon, p1) {
+    Ok(v) => {
+      failures = failures + expect(v.like_count == 1, "like_count is 1 after duplicate self-like");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_post after self-like");
+    }
+  }
+  match list_notifications(&store, &alice, &t1) {
+    Ok(ns) => {
+      failures = failures + expect(ns.len() == 0, "self-like produces no notification");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "list_notifications after self-like");
+    }
+  }
+
+  // Bob likes twice -> count becomes 2 (not 3)
+  let _ = like_post(&mut store, &bob, &t1, p1);
+  let _ = like_post(&mut store, &bob, &t1, p1);
+  match get_post(&store, &anon, p1) {
+    Ok(v) => {
+      failures = failures + expect(v.like_count == 2 && reconcile_like_count(&store, p1), "idempotent like keeps count at 2");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_post after bob like");
+    }
+  }
+
+  // Liker list visible only to author and operator
+  match get_post_likers(&store, &alice, p1) {
+    Ok(likers) => {
+      failures = failures + expect(likers.len() == 2, "author sees likers");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "author get_post_likers ok");
+    }
+  }
+  match get_post_likers(&store, &op, p1) {
+    Ok(likers) => {
+      failures = failures + expect(likers.len() == 2, "operator sees likers");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "operator get_post_likers ok");
+    }
+  }
+  match get_post_likers(&store, &carol, p1) {
+    Ok(_) => {
+      failures = failures + expect(false, "non-author non-operator cannot see likers");
+    }
+    Err(e) => {
+      failures = failures + expect(same_action_err(e, ActionError.Unauthorized), "carol get_post_likers unauthorized");
+    }
+  }
+  match get_post_likers(&store, &anon, p1) {
+    Ok(_) => {
+      failures = failures + expect(false, "anonymous cannot see likers");
+    }
+    Err(e) => {
+      failures = failures + expect(same_action_err(e, ActionError.Unauthorized), "anonymous get_post_likers unauthorized");
+    }
+  }
+
+  // Bob unlikes twice -> count becomes 1 (idempotent, never double-decrements)
+  let _ = unlike_post(&mut store, &bob, p1);
+  let _ = unlike_post(&mut store, &bob, p1);
+  match get_post(&store, &anon, p1) {
+    Ok(v) => {
+      failures = failures + expect(v.like_count == 1 && reconcile_like_count(&store, p1), "idempotent unlike keeps count at 1");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_post after bob unlike");
+    }
+  }
+
+  return failures;
+}
+
+fn test_replies_and_hide() -> Int
+  intent "Verify flat reply threading under root, surviving parent tombstone, and root-author hide_reply"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  let mut store = new_store();
+  let anon = anonymous();
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let carol = principal(3, true, false);
+  let t1 = clock_snapshot(4000);
+  let t2 = clock_snapshot(4010);
+  let t3 = clock_snapshot(4020);
+
+  let root = unwrap_id(create_post_text(&mut store, &alice, &t1, "rep-root", "root post", 0, 0));
+  let r1 = unwrap_id(create_post_text(&mut store, &bob, &t2, "rep-1", "reply 1", root, 0));
+  let r2 = unwrap_id(create_post_text(&mut store, &carol, &t3, "rep-2", "reply to reply 1", r1, 0));
+
+  // Reply to reply has parent_id = r1, root_id = root (flat under root)
+  match get_post(&store, &anon, r2) {
+    Ok(v) => {
+      failures = failures + expect(v.parent_id == r1 && v.root_id == root, "nested reply flattens root_id to root");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_post r2 ok");
+    }
+  }
+
+  // Non-root author cannot hide reply
+  let r_bad_hide = hide_reply(&mut store, &bob, &t3, r2, "not root author");
+  failures = failures + expect(is_action_err_bool(&r_bad_hide, ActionError.Rejected), "non-root author cannot hide reply");
+
+  // Root author hides r1 -> excluded from get_replies, but r1 itself is NOT deleted
+  match hide_reply(&mut store, &alice, &t3, r1, "off-topic") {
+    Ok(ok) => {
+      failures = failures + expect(ok, "root author hides reply");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "hide_reply ok");
+    }
+  }
+  match get_replies(&store, &anon, root, None, 20) {
+    Ok(page) => {
+      let only_r2 = match page.items.get(0) {
+        Some(v) => v.id == r2,
+        None => false,
+      };
+      failures = failures + expect(page.items.len() == 1 && only_r2, "hidden reply excluded from get_replies");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_replies after hide ok");
+    }
+  }
+  match get_post(&store, &anon, r1) {
+    Ok(v) => {
+      failures = failures + expect(!v.is_tombstone && v.body == "reply 1", "hidden reply is not deleted");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "hidden reply still readable via get_post");
+    }
+  }
+
+  // Delete root -> root becomes tombstone, replies under root still retrievable
+  let _ = delete_post(&mut store, &alice, &t3, root);
+  match get_replies(&store, &anon, root, None, 20) {
+    Ok(page) => {
+      failures = failures + expect(page.items.len() == 1, "replies survive root tombstone");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "get_replies survives root tombstone");
+    }
+  }
+
+  return failures;
+}
+
+fn test_notifications() -> Int
+  intent "Verify notification generation, deduplication, deleted-target hiding, read states, unread cap 99, and 90-day retention"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  // Retention = 100 seconds for fast expiry testing
+  let mut store = new_store_with_limits(2000, 604800, 100);
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let t1 = clock_snapshot(5000);
+  let t2 = clock_snapshot(5010);
+  let t3 = clock_snapshot(5020);
+
+  let p1 = unwrap_id(create_post_text(&mut store, &alice, &t1, "n-p1", "hello", 0, 0));
+
+  // Self-reply produces no notification
+  let _ = create_post_text(&mut store, &alice, &t1, "n-self-r", "self reply", p1, 0);
+  match list_notifications(&store, &alice, &t1) {
+    Ok(ns) => {
+      failures = failures + expect(ns.len() == 0, "self-reply produces no notification");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "list_notifications self-reply");
+    }
+  }
+
+  // Follow -> unfollow -> re-follow deduplicates to 1 Followed notification
+  let _ = follow_user(&mut store, &bob, &t1, 1);
+  let _ = unfollow_user(&mut store, &bob, 1);
+  let _ = follow_user(&mut store, &bob, &t2, 1);
+
+  // Like -> unlike -> re-like deduplicates to 1 Liked notification
+  let _ = like_post(&mut store, &bob, &t1, p1);
+  let _ = unlike_post(&mut store, &bob, p1);
+  let _ = like_post(&mut store, &bob, &t2, p1);
+
+  // Reply generates 1 Replied notification
+  let rep_id = unwrap_id(create_post_text(&mut store, &bob, &t3, "n-r1", "bob reply", p1, 0));
+
+  let mut follow_notif_id = 0;
+  match list_notifications(&store, &alice, &t3) {
+    Ok(ns) => {
+      let has_3 = ns.len() == 3;
+      let first_is_reply = match ns.get(0) {
+        Some(n) => is_notif_kind(n.kind.clone(), NotificationKind.Replied) && n.target_post_id == rep_id,
+        None => false,
+      };
+      let mut last_is_follow = false;
+      match ns.get(2) {
+        Some(n) => {
+          follow_notif_id = n.id;
+          last_is_follow = is_notif_kind(n.kind.clone(), NotificationKind.Followed);
+        }
+        None => {}
+      }
+      failures = failures + expect(has_3 && first_is_reply && last_is_follow, "deduplicated 3 notifications in reverse chronological order");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "list_notifications 3 items");
+    }
+  }
+
+  // Individual mark read & bulk mark read until timestamp
+  match mark_notification_read(&mut store, &alice, follow_notif_id) {
+    Ok(ok) => {
+      failures = failures + expect(ok, "individual mark_notification_read succeeds");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "mark_notification_read ok");
+    }
+  }
+  match unread_notification_count(&store, &alice, &t3) {
+    Ok(cnt) => {
+      failures = failures + expect(cnt == 2, "unread count is 2 after marking 1 read");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "unread count 2 ok");
+    }
+  }
+  match mark_notifications_read_until(&mut store, &alice, 5015) {
+    Ok(updated) => {
+      failures = failures + expect(updated == 1, "bulk read until 5015 marks 1 more notification");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "bulk read ok");
+    }
+  }
+  match unread_notification_count(&store, &alice, &t3) {
+    Ok(cnt) => {
+      failures = failures + expect(cnt == 1, "unread count is 1 after bulk read");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "unread count 1 ok");
+    }
+  }
+
+  // Deleting target post (rep_id) removes its notification from list and unread count
+  let _ = delete_post(&mut store, &bob, &t3, rep_id);
+  match unread_notification_count(&store, &alice, &t3) {
+    Ok(cnt) => {
+      failures = failures + expect(cnt == 0, "deleting target post hides notification from unread count");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "unread count 0 after target delete");
+    }
+  }
+  match list_notifications(&store, &alice, &t3) {
+    Ok(ns) => {
+      failures = failures + expect(ns.len() == 2, "deleted target post notification excluded from list");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "list_notifications after target delete");
+    }
+  }
+
+  // Retention: at t = 5100 (5000 + 100), notifications created at 5000 expire and are purged
+  let t_exp = clock_snapshot(5100);
+  match list_notifications(&store, &alice, &t_exp) {
+    Ok(ns) => {
+      failures = failures + expect(ns.len() == 0, "expired notifications hidden from list");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "list_notifications after expiry");
+    }
+  }
+  let purged = purge_expired_notifications(&mut store, &t_exp);
+  failures = failures + expect(purged == 2, "purge_expired_notifications removes expired rows");
+
+  // Unread count cap at 99: 105 distinct followers -> unread_notification_count == 99
+  let mut cap_store = new_store();
+  let t_cap = clock_snapshot(6000);
+  let mut s = 100;
+  while s < 205 {
+    let fan = principal(s, true, false);
+    let _ = follow_user(&mut cap_store, &fan, &t_cap, 1);
+    s = s + 1;
+  }
+  match unread_notification_count(&cap_store, &alice, &t_cap) {
+    Ok(cnt) => {
+      failures = failures + expect(cnt == 99, "unread notification count capped at 99");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "unread cap 99 ok");
+    }
+  }
+
+  return failures;
+}
+
+fn test_keyset_pagination() -> Int
+  intent "Verify keyset pagination ordering, tie-breaking, page size clamping, insert/delete stability, 7-day window, and tampered cursor safety"
+  requires none
+  ensures none
+  effects console
+{
+  let mut failures = 0;
+  // Home window = 1000 seconds for testing window boundary
+  let mut store = new_store_with_limits(2000, 1000, 7776000);
+  let alice = principal(1, true, false);
+  let bob = principal(2, true, false);
+  let carol = principal(3, true, false);
+  let t_old = clock_snapshot(100);
+  let t_win1 = clock_snapshot(2000);
+  let t_win2 = clock_snapshot(2010);
+  let t_now = clock_snapshot(2050);
+
+  let _ = follow_user(&mut store, &alice, &t_old, 2);
+
+  // Out-of-window post (100 < 2050 - 1000 = 1050) must be excluded from home timeline
+  let p_old = unwrap_id(create_post_text(&mut store, &bob, &t_old, "pg-old", "too old", 0, 0));
+  // Unfollowed Carol post must be excluded from home timeline
+  let p_carol = unwrap_id(create_post_text(&mut store, &carol, &t_win1, "pg-carol", "unfollowed", 0, 0));
+
+  // 4 in-window posts: two share the exact same timestamp t_win1 to verify (created_at, id) tie-breaking
+  let p1 = unwrap_id(create_post_text(&mut store, &alice, &t_win1, "pg-1", "p1", 0, 0));
+  let p2 = unwrap_id(create_post_text(&mut store, &bob, &t_win1, "pg-2", "p2", 0, 0));
+  let p3 = unwrap_id(create_post_text(&mut store, &alice, &t_win2, "pg-3", "p3", 0, 0));
+  let p4 = unwrap_id(create_post_text(&mut store, &bob, &t_win2, "pg-4", "p4", 0, 0));
+  let _ = p_old + p_carol;
+
+  // Fetch page 1 (limit 2)
+  let mut page1_ids = List.new();
+  let mut next_cur = None;
+  match get_home_timeline(&store, &alice, &t_now, None, 2) {
+    Ok(page1) => {
+      failures = failures + expect(page1.items.len() == 2, "home page 1 returns 2 items");
+      let id0 = match page1.items.get(0) {
+        Some(v) => v.id,
+        None => 0,
+      };
+      let id1 = match page1.items.get(1) {
+        Some(v) => v.id,
+        None => 0,
+      };
+      page1_ids.push(id0);
+      page1_ids.push(id1);
+      // Both p3 and p4 have t_win2, so higher ID must come first in DESC order
+      failures = failures + expect(id0 > id1 && (id0 == p3 || id0 == p4) && (id1 == p3 || id1 == p4), "DESC tie-breaking by id when created_at equal");
+      next_cur = page1.next_cursor;
+    }
+    Err(_) => {
+      failures = failures + expect(false, "home page 1 ok");
+    }
+  }
+
+  // Concurrent insert (newer post at t_now) AND delete of an already-seen post between page 1 and page 2
+  let t_newer = clock_snapshot(2040);
+  let _ = create_post_text(&mut store, &alice, &t_newer, "pg-new", "inserted between pages", 0, 0);
+  let _ = delete_post(&mut store, &alice, &t_now, p3);
+
+  // Fetch page 2 using page 1's cursor -> must return exactly p1 and p2 (no duplicates, no skips)
+  match get_home_timeline(&store, &alice, &t_now, next_cur, 2) {
+    Ok(page2) => {
+      let id0 = match page2.items.get(0) {
+        Some(v) => v.id,
+        None => 0,
+      };
+      let id1 = match page2.items.get(1) {
+        Some(v) => v.id,
+        None => 0,
+      };
+      let no_next = match page2.next_cursor {
+        None => true,
+        Some(_) => false,
+      };
+      failures = failures + expect(page2.items.len() == 2 && id0 > id1 && (id0 == p1 || id0 == p2) && (id1 == p1 || id1 == p2) && no_next, "keyset page 2 stable across insert/delete with no duplicates or skips");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "home page 2 ok");
+    }
+  }
+
+  // Tampered cursor pointing into the distant future or right after p_old cannot bypass 7-day window or block
+  let tampered = Some(cursor(200, 999999999));
+  match get_home_timeline(&store, &alice, &t_now, tampered, 20) {
+    Ok(page) => {
+      failures = failures + expect(page.items.len() == 0, "tampered cursor cannot expose posts outside 7-day window");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "tampered cursor handled safely");
+    }
+  }
+
+  // Page size clamping: 55 posts -> limit 0 returns 20 (default), limit 100 returns 50 (max)
+  let mut big = new_store();
+  let t_big = clock_snapshot(9000);
+  let mut k = 0;
+  while k < 55 {
+    let op_id = bulk_op_id(k);
+    let _ = create_post_text(&mut big, &alice, &t_big, op_id, "bulk post", 0, 0);
+    k = k + 1;
+  }
+  match get_user_posts(&big, &alice, 1, None, 0) {
+    Ok(page) => {
+      let has_next = match page.next_cursor {
+        Some(_) => true,
+        None => false,
+      };
+      failures = failures + expect(page.items.len() == 20 && has_next, "limit <= 0 defaults to 20");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "default page size ok");
+    }
+  }
+  match get_user_posts(&big, &alice, 1, None, 100) {
+    Ok(page) => {
+      let has_next = match page.next_cursor {
+        Some(_) => true,
+        None => false,
+      };
+      failures = failures + expect(page.items.len() == 50 && has_next, "limit > 50 clamped to 50");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "max page size ok");
+    }
+  }
+
+  // Replies ascending keyset pagination with same-timestamp tie-breaking
+  let root = unwrap_id(create_post_text(&mut store, &alice, &t_now, "asc-root", "root", 0, 0));
+  let rep_a = unwrap_id(create_post_text(&mut store, &bob, &t_now, "asc-r1", "r1", root, 0));
+  let rep_b = unwrap_id(create_post_text(&mut store, &bob, &t_now, "asc-r2", "r2", root, 0));
+  match get_replies(&store, &alice, root, None, 1) {
+    Ok(rp1) => {
+      let first_id = match rp1.items.get(0) {
+        Some(v) => v.id,
+        None => 0,
+      };
+      match get_replies(&store, &alice, root, rp1.next_cursor, 1) {
+        Ok(rp2) => {
+          let second_id = match rp2.items.get(0) {
+            Some(v) => v.id,
+            None => 0,
+          };
+          failures = failures + expect(first_id < second_id && (first_id == rep_a || first_id == rep_b) && (second_id == rep_a || second_id == rep_b), "replies ASC keyset tie-breaking by id");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "replies page 2 ok");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "replies page 1 ok");
+    }
+  }
+
+  let _ = page1_ids.len();
+  return failures;
+}
+
+fn main()
+  intent "Run the ADR 0082 Stage 1 contract suite on both evaluator and native backends"
+  requires none
+  ensures none
+  effects console
+{
+  let failures = test_body_normalization() + test_posts_tombstone_idempotency() + test_follow_and_block() + test_reactions() + test_replies_and_hide() + test_notifications() + test_keyset_pagination();
+  if failures == 0 {
+    console.log(&"stage1 ok");
+  }
+}
