@@ -269,7 +269,8 @@ fn test_service(dir: &String) -> Result<Int, Int>
   }, "force deleted post is a tombstone");
   failures = failures + expect(outcome_bool(suspend(&mut svc, &alice, &bob, "x", 9011)) == "forbidden", "a non-operator cannot suspend");
   failures = failures + expect(outcome_bool(suspend(&mut svc, &op, &bob, "abuse", 9012)) == "ok", "operator suspends");
-  failures = failures + expect(outcome_int(create_post(&mut svc, &bob, &"op10", &"after", 9013)) == "forbidden", "a suspended subject cannot post");
+  failures = failures + expect(outcome_bool(suspend(&mut svc, &op, &bob, "abuse again", 9012)) == "ok", "suspending twice is a no-op");
+  failures = failures + expect(outcome_int(create_post(&mut svc, &bob, &"op10", &"after", 9013)) == "forbidden", "a suspended subject cannot post and the service keeps running");
 
   // 再起動: 保存した投稿・プロフィール・墓標・権限の判定が変わらない。
   failures = failures + expect(close_service(svc).is_ok(), "close service");

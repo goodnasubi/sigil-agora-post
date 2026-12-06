@@ -1265,6 +1265,9 @@ pub fn get_post_public(service: &Service, post_id: Int) -> Result<PostView, Serv
   ensures none
   effects none
 {
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
   return match get_post(&service.store, &anonymous(), post_id) {
     Ok(v) => Ok(v),
     Err(e) => Err(translate(e)),
@@ -1395,11 +1398,16 @@ pub fn suspend(service: &mut Service, sub: &Bytes, target_sub: &Bytes, reason: S
     }
   }
   let clk = clock_snapshot(now);
+  let audit_before = service.store.audit_logs.len();
   match suspend_account(&mut service.store, &actor, &clk, target_subject, reason) {
     Ok(_) => {}
     Err(e) => {
       return Err(translate(e));
     }
+  }
+  // 既に停止済みなら契約は監査ログを積まない。保存済みの行を二重に書かない（主キー重複で店が止まる）。
+  if service.store.audit_logs.len() == audit_before {
+    return Ok(true);
   }
   let audit = last_audit(&service);
   let mut tx2 = begin(&mut service)?;
