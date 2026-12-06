@@ -318,7 +318,7 @@ fn test_body_normalization() -> Int
   }
 
   // NFC canonical ordering: c (0x63) + U+0301 (CC 81, CCC 230) + U+0327 (CC A7, CCC 202)
-  // Reorders to c + U+0327 + U+0301 -> ç (C3 A7) + U+0301 (CC 81) = 2 code points
+  // Reorders to c + U+0327 + U+0301 -> ç (U+00E7) + U+0301 -> ḉ (U+1E09: E1 B8 89) = 1 code point
   let mut ord_b = Bytes.new();
   ord_b.push(99);
   ord_b.push(204);
@@ -340,11 +340,7 @@ fn test_body_normalization() -> Int
         Some(v) => v + 0,
         None => -1,
       };
-      let b3 = match b.get(3) {
-        Some(v) => v + 0,
-        None => -1,
-      };
-      failures = failures + expect(body_char_count(&s) == 2 && b0 == 195 && b1 == 167 && b2 == 204 && b3 == 129, "canonical ordering + composition");
+      failures = failures + expect(body_char_count(&s) == 1 && b0 == 225 && b1 == 184 && b2 == 137, "canonical ordering + composition");
     }
     Err(_) => {
       failures = failures + expect(false, "canonical ordering accepted");
@@ -400,6 +396,84 @@ fn test_body_normalization() -> Int
   let r_501 = normalize_body_bytes(&raw_501, false);
   failures = failures + expect(is_body_err(&r_501, BodyError.TooLong), "501 codepoints rejected as TooLong");
 
+  // Singleton canonical decomposition: U+212B (Å, E2 84 AB) -> U+00C5 (Å, C3 85)
+  let mut angstrom = Bytes.new();
+  angstrom.push(226);
+  angstrom.push(132);
+  angstrom.push(171);
+  let mut aring = Bytes.new();
+  aring.push(195);
+  aring.push(133);
+  match normalize_body_bytes(&angstrom, false) {
+    Ok(s_ang) => {
+      match normalize_body_bytes(&aring, false) {
+        Ok(s_ar) => {
+          failures = failures + expect(s_ang == s_ar && body_char_count(&s_ang) == 1, "U+212B normalizes to U+00C5");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "U+00C5 accepted");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+212B accepted");
+    }
+  }
+
+  // Canonical decomposition expansion: 500 x U+0344 (CD 84) -> 1000 codepoints in NFC -> TooLong
+  let mut u0344_500 = Bytes.new();
+  let mut k = 0;
+  while k < 500 {
+    u0344_500.push(205);
+    u0344_500.push(132);
+    k = k + 1;
+  }
+  let r_u0344 = normalize_body_bytes(&u0344_500, false);
+  failures = failures + expect(is_body_err(&r_u0344, BodyError.TooLong), "500 x U+0344 expands to 1000 codepoints in NFC and is rejected as TooLong");
+
+  // Precomposed + lower-CCC combining mark: U+00C5 (Å, C3 85) + U+0323 (CC A3, CCC 220)
+  // decomposes to A + U+030A(230) + U+0323(220) -> reorders -> recomposes to U+1EA0 (E1 BA A0) + U+030A (CC 8A)
+  let mut aring_dot = Bytes.new();
+  aring_dot.push(195);
+  aring_dot.push(133);
+  aring_dot.push(204);
+  aring_dot.push(163);
+  let mut adot_ring = Bytes.new();
+  adot_ring.push(225);
+  adot_ring.push(186);
+  adot_ring.push(160);
+  adot_ring.push(204);
+  adot_ring.push(138);
+  match normalize_body_bytes(&aring_dot, false) {
+    Ok(s1) => {
+      match normalize_body_bytes(&adot_ring, false) {
+        Ok(s2) => {
+          failures = failures + expect(s1 == s2 && body_char_count(&s1) == 2, "U+00C5 + U+0323 decomposes, reorders, and recomposes to U+1EA0 + U+030A");
+        }
+        Err(_) => {
+          failures = failures + expect(false, "U+1EA0 + U+030A accepted");
+        }
+      }
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+00C5 + U+0323 accepted");
+    }
+  }
+
+  // Composition exclusion: U+0958 (Devanagari Qa, E0 A5 98) decomposes to U+0915 + U+093C (2 codepoints in NFC)
+  let mut qa = Bytes.new();
+  qa.push(224);
+  qa.push(165);
+  qa.push(152);
+  match normalize_body_bytes(&qa, false) {
+    Ok(s_qa) => {
+      failures = failures + expect(body_char_count(&s_qa) == 2, "composition exclusion U+0958 stays 2 codepoints in NFC");
+    }
+    Err(_) => {
+      failures = failures + expect(false, "U+0958 accepted");
+    }
+  }
+
   return failures;
 }
 
@@ -442,6 +516,18 @@ fn test_posts_tombstone_idempotency() -> Int
   let p1 = unwrap_id(create_post(&mut store, &alice, &t1, "op-1", &nfd_e, 0, 0));
   let p1_retry = unwrap_id(create_post(&mut store, &alice, &t2, "op-1", &nfc_e, 0, 0));
   failures = failures + expect(p1 > 0 && p1 == p1_retry, "same actor+op_id+NFC-equivalent body returns same post ID");
+
+  // Idempotency: U+212B (Å) vs U+00C5 (Å) with same (actor, op_id) -> same post ID (not Conflict)
+  let mut angstrom_body = Bytes.new();
+  angstrom_body.push(226);
+  angstrom_body.push(132);
+  angstrom_body.push(171);
+  let mut aring_body = Bytes.new();
+  aring_body.push(195);
+  aring_body.push(133);
+  let p_ang = unwrap_id(create_post(&mut store, &alice, &t1, "op-ang", &angstrom_body, 0, 0));
+  let p_ang_retry = unwrap_id(create_post(&mut store, &alice, &t2, "op-ang", &aring_body, 0, 0));
+  failures = failures + expect(p_ang > 0 && p_ang == p_ang_retry, "U+212B and U+00C5 are idempotency-equivalent");
 
   // Same actor + same op_id + different content -> Conflict
   let r_conflict = create_post_text(&mut store, &alice, &t2, "op-1", "different body", 0, 0);
