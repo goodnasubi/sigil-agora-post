@@ -1,0 +1,406 @@
+module tests.stage4
+  targets server
+  trust none
+
+use agora_auth.authenticate;
+use agora_auth.close_auth;
+use agora_auth.open_auth;
+use agora_auth.sign_up;
+use agora_auth.start_session;
+use agora_service.ServiceError;
+use agora_service.block;
+use agora_service.close_service;
+use agora_service.create_post;
+use agora_service.create_profile;
+use agora_service.create_reply;
+use agora_service.default_like_limit;
+use agora_service.default_reply_limit;
+use agora_service.delete_own_post;
+use agora_service.follow;
+use agora_service.force_delete;
+use agora_service.get_post_public;
+use agora_service.hide;
+use agora_service.home_timeline;
+use agora_service.http_status;
+use agora_service.like;
+use agora_service.likers;
+use agora_service.open_service;
+use agora_service.reconcile_likes;
+use agora_service.replies;
+use agora_service.service_db_id;
+use agora_service.subject_timeline;
+use agora_service.unlike;
+use contract.DeleteReason;
+use contract.PostView;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.error.DbError;
+use db.relation.rel_drop_index;
+use db.relation.rel_drop_table;
+
+fn verify(ok: Bool, message: String) -> Result<Bool, ServiceError>
+  intent "失敗した検査の内容を表示する"
+  requires none
+  ensures none
+  effects console
+{
+  if !ok {
+    console.log(&message);
+    return Err(ServiceError.InvalidInput);
+  }
+  return Ok(true);
+}
+
+fn sub(n: Int) -> Bytes
+  intent "試験用の一意な利用者 ID"
+  requires none
+  ensures none
+  effects none
+{
+  let mut id = Bytes.new();
+  id.push(n / 256);
+  id.push(n % 256);
+  while id.byte_len() < 16 {
+    id.push(0);
+  }
+  return id;
+}
+
+fn handle(n: Int) -> String
+  intent "試験用の一意なハンドルを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = "user".as_bytes();
+  name.push(97 + n / 676);
+  name.push(97 + n / 26 % 26);
+  name.push(97 + n % 26);
+  return name.to_string_utf8().unwrap_or("");
+}
+
+fn status(outcome: Result<Bool, ServiceError>) -> Int
+  intent "結果の HTTP 状態を返す（成功は 200）"
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Ok(_) => 200,
+    Err(e) => http_status(&e),
+  };
+}
+
+fn status_id(outcome: Result<Int, ServiceError>) -> Int
+  intent "投稿 ID の結果の HTTP 状態を返す（成功は 200）"
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Ok(_) => 200,
+    Err(e) => http_status(&e),
+  };
+}
+
+fn status_list(outcome: Result<List<Int>, ServiceError>) -> Int
+  intent "一覧の結果の HTTP 状態を返す（成功は 200）"
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Ok(_) => 200,
+    Err(e) => http_status(&e),
+  };
+}
+
+fn op_name(prefix: String, n: Int) -> String
+  intent "試験用の一意な操作 ID を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = prefix.as_bytes();
+  name.push(97 + n / 676 % 26);
+  name.push(97 + n / 26 % 26);
+  name.push(97 + n % 26);
+  return name.to_string_utf8().unwrap_or("");
+}
+
+fn id_at_list(items: &List<Int>, index: Int) -> Int
+  intent "一覧の指定位置の ID（無ければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match items.get(index) {
+    Some(id) => id,
+    None => -1,
+  };
+}
+
+fn id_at(items: &List<PostView>, index: Int) -> Int
+  intent "一覧の指定位置の投稿 ID（無ければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match items.get(index) {
+    Some(view) => view.id,
+    None => -1,
+  };
+}
+
+fn likes_of(service: &Service, post_id: Int) -> Int
+  intent "投稿の反応数（公開の取得で見える値）"
+  requires none
+  ensures none
+  effects none
+{
+  return match get_post_public(&service, post_id) {
+    Ok(view) => view.like_count,
+    Err(_) => -1,
+  };
+}
+
+fn authenticated_user() -> Result<Bytes, ServiceError>
+  intent "rune-auth の永続セッションから実際に認証された利用者 ID を得る"
+  requires none
+  ensures none
+  effects fs, random, task.suspend
+{
+  let mut auth = match open_auth("stage4-users", "stage4-sessions", 4096) {
+    Ok(auth) => Ok(auth),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let user = match sign_up(&mut auth, &"zed".as_bytes(), &Secret.from_bytes("correct horse battery".as_bytes()), 0) {
+    Ok(user) => Ok(user),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let session = match start_session(&mut auth, &user, 1, 3600) {
+    Ok(session) => Ok(session),
+    Err(_) => Err(ServiceError.Unauthenticated),
+  }?;
+  let found = authenticate(&mut auth, &session, 2);
+  let _ = close_auth(auth);
+  return match found {
+    Some(id) => Ok(id),
+    None => Err(ServiceError.Unauthenticated),
+  };
+}
+
+fn stage3_schema(dir: &String) -> Result<Bool, DbError>
+  intent "段 4 の表と索引を外し、既存の段 3 データベースと同じ構成にする"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database(dir.clone(), service_db_id())?;
+  let mut tx = begin_tx(&mut database)?;
+  rel_drop_index(&database, &mut tx, &"likes_post")?;
+  rel_drop_table(&database, &mut tx, &"likes")?;
+  rel_drop_table(&database, &mut tx, &"hidden_replies")?;
+  tx_commit(&mut tx, &mut database)?;
+  return close_database(database);
+}
+
+fn migration() -> Result<Bool, ServiceError>
+  intent "段 3 までの既存データベースを開くと、データを保ったまま段 4 の表が作られ、反応が使える"
+  requires none
+  ensures none
+  effects console, fs, random
+{
+  let dir = "stage4-migration";
+  let mut service = open_service(dir.clone(), List.new(), 30, 3600)?;
+  let alice = sub(1);
+  let bob = sub(2);
+  create_profile(&mut service, &alice, &"alice", &"Alice", 0)?;
+  create_profile(&mut service, &bob, &"bob", &"Bob", 0)?;
+  let post = create_post(&mut service, &alice, &"before", &"stage 3 era", 1)?;
+  close_service(service)?;
+  verify(stage3_schema(&dir).is_ok(), "prepare stage 3 database")?;
+  service = open_service(dir.clone(), List.new(), 30, 3600)?;
+  verify(likes_of(&service, post) == 0, "posts survive the migration")?;
+  like(&mut service, &bob, post, 2)?;
+  let mismatch = reconcile_likes(&mut service)?;
+  verify(likes_of(&service, post) == 1 && mismatch == 0, "likes work after the migration")?;
+  close_service(service)?;
+  return Ok(true);
+}
+
+fn functional() -> Result<Bool, ServiceError>
+  intent "実 DB で反応・返信・非表示・強制削除・頻度制限・再起動を検査する"
+  requires none
+  ensures none
+  effects console, fs, random, task.suspend
+{
+  let dir = "stage4-functional";
+  let operator = sub(9);
+  let mut operators = List.new();
+  operators.push(operator.clone());
+  let mut service = open_service(dir.clone(), operators.clone(), 100, 3600)?;
+  let alice = sub(1);
+  let bob = sub(2);
+  let carol = sub(3);
+  let zed = authenticated_user()?;
+  create_profile(&mut service, &alice, &"alice", &"Alice", 0)?;
+  create_profile(&mut service, &bob, &"bob", &"Bob", 0)?;
+  create_profile(&mut service, &carol, &"carol", &"Carol", 0)?;
+  create_profile(&mut service, &operator, &"ops", &"Operator", 0)?;
+  create_profile(&mut service, &zed, &"zed", &"Zed", 0)?;
+
+  // 返信の親子と平坦化: 返信への返信も同じルートの下に並ぶ。
+  let root = create_post(&mut service, &alice, &"root", &"root post", 100)?;
+  let r1 = create_reply(&mut service, &bob, &"r1", root, &"first reply", 110)?;
+  let r2 = create_reply(&mut service, &carol, &"r2", r1, &"reply to a reply", 120)?;
+  verify(create_reply(&mut service, &bob, &"r1", root, &"first reply", 111)? == r1, "a replayed reply returns the same id")?;
+  verify(status_id(create_reply(&mut service, &bob, &"r1", r1, &"first reply", 111)) == 409, "the same operation id with another parent conflicts")?;
+  verify(status_id(create_reply(&mut service, &bob, &"none", 999999, &"orphan", 112)) == 403, "a reply to a missing parent is refused")?;
+  verify(status_id(create_reply(&mut service, &bob, &"zero", 0, &"no parent", 112)) == 400, "create_reply needs a parent")?;
+  let page = replies(&mut service, &None, root, None, 20)?;
+  verify(page.page.items.len() == 2 && id_at(&page.page.items, 0) == r1 && id_at(&page.page.items, 1) == r2, "replies are flat and ascending")?;
+  verify(match page.page.items.get(1) {
+    Some(view) => view.parent_id == r1 && view.root_id == root,
+    None => false,
+  }, "a nested reply keeps its parent but belongs to the root")?;
+  let first = replies(&mut service, &None, root, None, 1)?;
+  let second = replies(&mut service, &None, root, first.page.next_cursor, 1)?;
+  verify(first.page.items.len() == 1 && id_at(&first.page.items, 0) == r1 && second.page.items.len() == 1 && id_at(&second.page.items, 0) == r2 && second.page.next_cursor.is_none(), "keyset paging over replies")?;
+  verify(replies(&mut service, &None, 424242, None, 20).is_err(), "unknown root is an error")?;
+  follow(&mut service, &alice, &bob, 121)?;
+  let home = home_timeline(&mut service, &alice, 200, None, 20)?;
+  verify(home.page.items.len() == 2 && id_at(&home.page.items, 0) == r1 && id_at(&home.page.items, 1) == root, "home shows only replies written by followed subjects")?;
+
+  // 反応の冪等と件数の照合。
+  like(&mut service, &bob, root, 130)?;
+  like(&mut service, &bob, root, 131)?;
+  like(&mut service, &carol, root, 132)?;
+  like(&mut service, &alice, root, 133)?;
+  let mismatch0 = reconcile_likes(&mut service)?;
+  verify(likes_of(&service, root) == 3 && mismatch0 == 0, "likes are idempotent and the count matches the rows")?;
+  unlike(&mut service, &bob, root, 134)?;
+  unlike(&mut service, &bob, root, 135)?;
+  let mismatch1 = reconcile_likes(&mut service)?;
+  verify(likes_of(&service, root) == 2 && mismatch1 == 0, "unlike is idempotent and the count matches the rows")?;
+  let author_view = likers(&mut service, &alice, root)?;
+  let operator_view = likers(&mut service, &operator, root)?;
+  verify(author_view.len() == 2 && operator_view.len() == 2, "the author and an operator see who reacted")?;
+  verify(status_list(likers(&mut service, &bob, root)) == 403, "other viewers get only the count")?;
+  let missing = status(like(&mut service, &carol, 999999, 136));
+  verify(missing == 403, "a missing post cannot be liked")?;
+  like(&mut service, &zed, root, 137)?;
+  verify(likes_of(&service, root) == 3, "an authenticated subject can react")?;
+
+  // ブロック関係の相手の投稿には反応できず、遅延した反応は墓標に付かない。
+  block(&mut service, &carol, &bob, 140)?;
+  let first_status1 = status(like(&mut service, &bob, r2, 141)) == 403;
+  let second_status1 = status(like(&mut service, &carol, r1, 141)) == 403;
+  verify(first_status1 && second_status1, "a block refuses reactions in both directions")?;
+  delete_own_post(&mut service, &carol, r2, 150)?;
+  verify(status(like(&mut service, &alice, r2, 151)) == 403, "a late like on a tombstone is refused")?;
+  let mismatch2 = reconcile_likes(&mut service)?;
+  verify(mismatch2 == 0, "the reaction rows of a tombstone are gone")?;
+  let after_delete = replies(&mut service, &None, root, None, 20)?;
+  verify(after_delete.page.items.len() == 2, "a deleted reply keeps its place as a tombstone")?;
+
+  // ルート投稿者による非表示。
+  let r3 = create_reply(&mut service, &zed, &"r3", root, &"off topic", 160)?;
+  verify(status(hide(&mut service, &bob, r3, "x", 161)) == 403, "only the root author may hide")?;
+  hide(&mut service, &alice, r3, "off-topic", 162)?;
+  hide(&mut service, &alice, r3, "off-topic", 163)?;
+  let public = replies(&mut service, &None, root, None, 20)?;
+  let for_author = replies(&mut service, &Some(alice.clone()), root, None, 20)?;
+  let for_operator = replies(&mut service, &Some(operator.clone()), root, None, 20)?;
+  verify(public.page.items.len() == 2 && for_author.page.items.len() == 3 && for_operator.page.items.len() == 3, "a hidden reply stays visible to the root author and an operator only")?;
+  let zed_posts = subject_timeline(&mut service, &None, &zed, None, 20)?;
+  verify(zed_posts.page.items.len() == 0, "a hidden reply is also left out of the public author list")?;
+  let zed_for_root = subject_timeline(&mut service, &Some(alice.clone()), &zed, None, 20)?;
+  verify(zed_for_root.page.items.len() == 1, "and shown to the root author")?;
+
+  // 運用者の強制削除（返信にも効く）と投稿停止。
+  verify(status(force_delete(&mut service, &bob, r1, DeleteReason.Spam, 170)) == 403, "a non-operator cannot force delete")?;
+  force_delete(&mut service, &operator, r1, DeleteReason.Abuse, 171)?;
+  verify(match get_post_public(&service, r1) {
+    Ok(view) => view.is_tombstone && view.body == "" && view.parent_id == root,
+    Err(_) => false,
+  }, "a force-deleted reply is a tombstone that keeps its parent")?;
+  let first_status2 = status(delete_own_post(&mut service, &bob, r1, 172)) == 403;
+  let second_status2 = status(like(&mut service, &carol, r1, 172)) == 403;
+  verify(first_status2 && second_status2, "deleted is terminal")?;
+
+  // 頻度制限: 返信と反応にそれぞれの上限があり、超過は 429。取り消しと再送は数えない。
+  let bulk = create_post(&mut service, &alice, &"bulk", &"bulk thread", 300)?;
+  let mut bulk_ids = List.new();
+  let mut writer = 0;
+  while writer < 3 {
+    let who = sub(200 + writer);
+    create_profile(&mut service, &who, &handle(200 + writer), &"Writer", 0)?;
+    let mut n = 0;
+    while n < default_reply_limit() {
+      bulk_ids.push(create_reply(&mut service, &who, &op_name("w", n), bulk, &"bulk reply", 301)?);
+      n = n + 1;
+    }
+    if writer == 0 {
+      verify(status_id(create_reply(&mut service, &who, &"over", bulk, &"over the limit", 302)) == 429, "reply 61 within the hour is 429")?;
+      verify(create_reply(&mut service, &who, &op_name("w", 0), bulk, &"bulk reply", 303)? == id_at_list(&bulk_ids, 0), "a replay is not counted against the limit")?;
+    }
+    writer = writer + 1;
+  }
+  let fan = sub(300);
+  create_profile(&mut service, &fan, &"fan", &"Fan", 0)?;
+  let mut liked = 0;
+  while liked < default_like_limit() {
+    like(&mut service, &fan, id_at_list(&bulk_ids, liked), 310)?;
+    liked = liked + 1;
+  }
+  verify(status(like(&mut service, &fan, id_at_list(&bulk_ids, default_like_limit()), 311)) == 429, "like 121 within the hour is 429")?;
+  verify(status(like(&mut service, &fan, id_at_list(&bulk_ids, 0), 312)) == 200, "a repeated like is not counted")?;
+  verify(status(unlike(&mut service, &fan, id_at_list(&bulk_ids, 0), 313)) == 200, "unlike is not limited")?;
+  let mismatch3 = reconcile_likes(&mut service)?;
+  verify(likes_of(&service, id_at_list(&bulk_ids, 0)) == 0 && mismatch3 == 0, "counts match the rows after the bulk run")?;
+  like(&mut service, &fan, id_at_list(&bulk_ids, 1), 314)?;
+
+  // 再起動: 反応・非表示・墓標・件数の照合が変わらない。
+  close_service(service)?;
+  service = open_service(dir.clone(), operators.clone(), 100, 3600)?;
+  verify(likes_of(&service, root) == 3 && likes_of(&service, id_at_list(&bulk_ids, 5)) == 1 && likes_of(&service, id_at_list(&bulk_ids, 0)) == 0, "reaction counts survive a restart")?;
+  let mismatch4 = reconcile_likes(&mut service)?;
+  verify(mismatch4 == 0, "rows and counts match after the restart")?;
+  let public_after = replies(&mut service, &None, root, None, 20)?;
+  let author_after = replies(&mut service, &Some(alice.clone()), root, None, 20)?;
+  verify(public_after.page.items.len() == 2 && author_after.page.items.len() == 3, "the hidden reply stays hidden after the restart")?;
+  verify(match get_post_public(&service, r1) {
+    Ok(view) => view.is_tombstone && view.body == "",
+    Err(_) => false,
+  }, "the force-deleted reply is still a tombstone")?;
+  let first_status3 = status(like(&mut service, &alice, r2, 400)) == 403;
+  let second_status3 = status(like(&mut service, &carol, r1, 400)) == 403;
+  verify(first_status3 && second_status3, "tombstones refuse reactions after the restart")?;
+  verify(likers(&mut service, &alice, root)?.len() == 3, "the author still sees who reacted")?;
+  let repeat_status = status(like(&mut service, &fan, id_at_list(&bulk_ids, 1), 401));
+  let repeat_count = likes_of(&service, id_at_list(&bulk_ids, 1));
+  verify(repeat_status == 200 && repeat_count == 1, "a repeated like after the restart is idempotent")?;
+  close_service(service)?;
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "段 4 の試験を実行する"
+  requires none
+  ensures none
+  effects console, fs, random, task.suspend
+{
+  if migration().is_err() {
+    console.log(&"stage4 migration failure");
+    return 1;
+  }
+  if functional().is_err() {
+    console.log(&"stage4 functional failure");
+    return 2;
+  }
+  console.log(&"stage4 ok");
+  return 0;
+}

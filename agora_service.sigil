@@ -30,21 +30,30 @@ use contract.get_blocks;
 use contract.get_followers;
 use contract.get_following;
 use contract.get_post;
+use contract.get_post_likers;
+use contract.get_replies;
+use contract.hide_reply;
 use contract.is_blocked_by;
 use contract.is_following;
+use contract.like_post;
 use contract.make_post_view;
 use contract.new_store;
 use contract.normalize_body;
 use contract.passes_cursor_desc;
 use contract.principal;
+use contract.reconcile_like_count;
+use contract.reply_hidden;
 use contract.restore_audit;
 use contract.restore_block;
 use contract.restore_follow;
+use contract.restore_hidden;
+use contract.restore_like;
 use contract.restore_operation;
 use contract.restore_post;
 use contract.suspend_account;
 use contract.unblock_user;
 use contract.unfollow_user;
+use contract.unlike_post;
 use db.database.Database;
 use db.database.Tx;
 use db.database.begin_tx;
@@ -121,6 +130,8 @@ pub struct Service {
   post_window: Int,
   post_hits: List<RateEntry>,
   follow_hits: List<RateEntry>,
+  reply_hits: List<RateEntry>,
+  like_hits: List<RateEntry>,
 }
 
 pub fn profiles_table() -> String
@@ -193,6 +204,24 @@ pub fn default_post_limit() -> Int
   effects none
 {
   return 30;
+}
+
+pub fn default_reply_limit() -> Int
+  intent "主体ごとの返信の上限（初期値。窓は 3600 秒。ADR 0082 決定 1 に従い、段 4 の実測で見直す）"
+  requires none
+  ensures none
+  effects none
+{
+  return 60;
+}
+
+pub fn default_like_limit() -> Int
+  intent "主体ごとの新規の反応（いいね）の上限（初期値。窓は 3600 秒。取り消しと冪等な再送は数えない）"
+  requires none
+  ensures none
+  effects none
+{
+  return 120;
 }
 
 pub fn default_post_window() -> Int
@@ -668,6 +697,8 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   let follows = scan_all(&mut service, &mut tx, &"follows")?;
   let blocks = scan_all(&mut service, &mut tx, &"blocks")?;
   let profile_rows = scan_all(&mut service, &mut tx, &profiles_table())?;
+  let like_rows = scan_all(&mut service, &mut tx, &"likes")?;
+  let hidden_rows = scan_all(&mut service, &mut tx, &"hidden_replies")?;
   let _ = tx_rollback(&mut tx, &mut service.database);
 
   let mut store = new_store();
@@ -690,6 +721,26 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
       None => {}
     }
     edge = edge + 1;
+  }
+  let mut like_at = 0;
+  while like_at < like_rows.len() {
+    match like_rows.get(like_at) {
+      Some(row) => {
+        store.likes.push(restore_like(int_column(&row, 1), int_column(&row, 2), int_column(&row, 3)));
+      }
+      None => {}
+    }
+    like_at = like_at + 1;
+  }
+  let mut hidden_at = 0;
+  while hidden_at < hidden_rows.len() {
+    match hidden_rows.get(hidden_at) {
+      Some(row) => {
+        store.hidden_replies.push(restore_hidden(int_column(&row, 1), int_column(&row, 0), int_column(&row, 2), str_column(&row, 3), int_column(&row, 4)));
+      }
+      None => {}
+    }
+    hidden_at = hidden_at + 1;
   }
   let mut i = 0;
   while i < post_rows.len() {
@@ -769,7 +820,7 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     Ok(d) => Ok(d),
     Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
   };
-  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new() };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
   let mut tx = begin(&mut service)?;
   let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
     Ok(f) => Ok(f),
@@ -781,6 +832,13 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     create_all_tables(&mut service, &mut tx)?;
   }
   match migrate_social(&mut service) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = close_service(service);
+      return Err(e);
+    }
+  }
+  match migrate_reactions(&mut service) {
     Ok(_) => {}
     Err(e) => {
       let _ = close_service(service);
@@ -1226,7 +1284,28 @@ fn find_post(service: &Service, post_id: Int) -> Option<Post>
 }
 
 pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, body: &String, now: Int) -> Result<Int, ServiceError>
-  intent "認証済みの主体として投稿を作る。操作 ID で冪等（同じ内容の再送は同じ投稿 ID、違う内容は Conflict）。頻度の上限を超えたら RateLimited（429）。返信は段 4 のため受け付けない"
+  intent "認証済みの主体として投稿を作る。操作 ID で冪等（同じ内容の再送は同じ投稿 ID、違う内容は Conflict）。頻度の上限を超えたら RateLimited（429）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  return create_entry(&mut service, &sub, &operation_id, 0, &body, now);
+}
+
+pub fn create_reply(service: &mut Service, sub: &Bytes, operation_id: &String, parent_id: Int, body: &String, now: Int) -> Result<Int, ServiceError>
+  intent "親の投稿へ返信する。返信は投稿の一種で、親とルートを持つ（返信への返信も同じルートの下に平坦に並ぶ）。親が削除済み・ブロック関係・存在しないときは Forbidden。頻度は返信用の上限（429）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if parent_id <= 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  return create_entry(&mut service, &sub, &operation_id, parent_id, &body, now);
+}
+
+fn create_entry(service: &mut Service, sub: &Bytes, operation_id: &String, parent_id: Int, body: &String, now: Int) -> Result<Int, ServiceError>
+  intent "投稿と返信の作成の共通部分。親の指定がなければ投稿の上限、あれば返信の上限で数える"
   requires none
   ensures none
   effects fs, random
@@ -1237,7 +1316,12 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
   let actor = principal_of(&mut service, &sub)?;
   let replay = has_operation(&service.store, actor.subject, &operation_id);
   if actor.subject > 0 && !replay {
-    let wait = rate_remaining(&service.post_hits, actor.subject, now, service.post_window, service.post_limit);
+    let mut wait = 0;
+    if parent_id > 0 {
+      wait = rate_remaining(&service.reply_hits, actor.subject, now, 3600, default_reply_limit());
+    } else {
+      wait = rate_remaining(&service.post_hits, actor.subject, now, service.post_window, service.post_limit);
+    }
     if wait > 0 {
       return Err(ServiceError.RateLimited(wait));
     }
@@ -1245,7 +1329,7 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
   seed_post_ids(&mut service)?;
   let clk = clock_snapshot(now);
   let mut post_id = 0;
-  match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), 0, 0) {
+  match create_post_text(&mut service.store, &actor, &clk, operation_id.clone(), body.clone(), parent_id, 0) {
     Ok(id) => {
       post_id = id;
     }
@@ -1290,7 +1374,11 @@ pub fn create_post(service: &mut Service, sub: &Bytes, operation_id: &String, bo
     }
   }
   commit(&mut service, &mut tx)?;
-  rate_record(&mut service.post_hits, actor.subject, now, service.post_window);
+  if parent_id > 0 {
+    rate_record(&mut service.reply_hits, actor.subject, now, 3600);
+  } else {
+    rate_record(&mut service.post_hits, actor.subject, now, service.post_window);
+  }
   return Ok(post_id);
 }
 
@@ -1408,6 +1496,8 @@ fn persist_post(service: &mut Service, post_id: Int, audit: &Option<AuditLog>) -
       return Err(stop_after_failure(&mut service, &mut tx, &e));
     }
   }
+  // 墓標になった投稿への反応は、同じトランザクションで消す（反応から投稿を辿れなくする）。
+  delete_likes_of(&mut service, &mut tx, post_id)?;
   match audit {
     Some(log) => {
       match rel_insert(&service.database, &mut tx, &audit_table(), &audit_row(&log)) {
@@ -1801,8 +1891,9 @@ pub fn home_timeline(service: &mut Service, sub: &Bytes, now: Int, after: Option
       Some(row) => {
         let author = int_column(&row, 1);
         let in_graph = author == viewer.subject || is_following(&service.store, viewer.subject, author);
-        if in_graph && !is_blocked_by(&service.store, viewer.subject, author) {
-          let view = make_post_view(&post_from_row(&row));
+        let entry = post_from_row(&row);
+        if in_graph && !is_blocked_by(&service.store, viewer.subject, author) && !hidden_from(&service, &viewer, &entry) {
+          let view = make_post_view(&entry);
           if passes_cursor_desc(&view, &after) {
             if page.items.len() == size {
               page.next_cursor = Some(last);
@@ -1827,10 +1918,12 @@ pub fn subject_timeline(service: &mut Service, sub: &Option<Bytes>, target_sub: 
   effects fs
 {
   let mut viewer = 0;
+  let mut viewer_principal = anonymous();
   match sub {
     Some(id) => {
       let actor = principal_of(&mut service, &id)?;
       viewer = actor.subject;
+      viewer_principal = actor;
     }
     None => {}
   }
@@ -1844,8 +1937,9 @@ pub fn subject_timeline(service: &mut Service, sub: &Option<Bytes>, target_sub: 
   while i < rows.len() {
     match rows.get(i) {
       Some(row) => {
-        let view = make_post_view(&post_from_row(&row));
-        if passes_cursor_desc(&view, &after) {
+        let entry = post_from_row(&row);
+        let view = make_post_view(&entry);
+        if passes_cursor_desc(&view, &after) && !hidden_from(&service, &viewer_principal, &entry) {
           candidates.push(view);
         }
       }
@@ -1878,4 +1972,363 @@ fn timeline_rows(service: &mut Service, index: &String, lower: Value, upper: Val
   }?;
   let _ = tx_rollback(&mut tx, &mut service.database);
   return Ok(rows);
+}
+
+// --- 段 4 の保存・反応・返信 ---
+
+fn migrate_reactions(service: &mut Service) -> Result<Bool, ServiceError>
+  intent "段 3 までのデータを保ったまま、反応の表と返信の非表示の表を一度だけ同時に作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin(&mut service)?;
+  match rel_table_exists(&service.database, &mut tx, &"likes") {
+    Ok(true) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Ok(true);
+    }
+    Ok(false) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut likes = List.new();
+  likes.push(column("pair", tag_bytes()));
+  likes.push(column("post_id", tag_int()));
+  likes.push(column("actor", tag_int()));
+  likes.push(column("created_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"likes", &likes, &"pair") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  match rel_create_index(&service.database, &mut tx, &"likes_post", &"likes", &"post_id", false) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  let mut hidden = List.new();
+  hidden.push(column("reply_id", tag_int()));
+  hidden.push(column("root_id", tag_int()));
+  hidden.push(column("hidden_by", tag_int()));
+  hidden.push(column("reason", tag_str()));
+  hidden.push(column("hidden_at", tag_int()));
+  match rel_create_table(&service.database, &mut tx, &"hidden_replies", &hidden, &"reply_id") {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(abandon(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+fn liked_by(store: &Store, post_id: Int, subject: Int) -> Bool
+  intent "主体がこの投稿に反応済みか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < store.likes.len() {
+    match store.likes.get(i) {
+      Some(l) => {
+        if l.post_id == post_id && l.actor == subject {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn delete_likes_of(service: &mut Service, tx: &mut Tx, post_id: Int) -> Result<Bool, ServiceError>
+  intent "投稿に付いた反応の行をすべて削除する（墓標への遷移と同じトランザクションで呼ぶ）"
+  requires none
+  ensures none
+  effects fs
+{
+  let bound = Some(Value.IntVal(post_id));
+  let rows = match rel_scan_index(&service.database, &mut tx, &"likes_post", &bound, &bound, &ScanOrder.Asc, -1) {
+    Ok(found) => Ok(found),
+    Err(e) => Err(stop_after_failure(&mut service, &mut tx, &e)),
+  }?;
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        match rel_delete(&service.database, &mut tx, &"likes", &pair_key(post_id, int_column(&row, 2))) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+fn persist_like_change(service: &mut Service, post_id: Int, subject: Int, now: Int, added: Bool) -> Result<Bool, ServiceError>
+  intent "反応の行の追加または削除と、投稿の反応数の更新を、1 つのトランザクションで書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut post = empty_post();
+  match find_post(&service, post_id) {
+    Some(p) => {
+      post = p;
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_post"));
+    }
+  }
+  let mut tx = begin(&mut service)?;
+  if added {
+    let mut row = List.new();
+    row.push(pair_key(post_id, subject));
+    row.push(Value.IntVal(post_id));
+    row.push(Value.IntVal(subject));
+    row.push(Value.IntVal(now));
+    match rel_insert(&service.database, &mut tx, &"likes", &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  } else {
+    match rel_delete(&service.database, &mut tx, &"likes", &pair_key(post_id, subject)) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  }
+  match rel_replace(&service.database, &mut tx, &posts_table(), &post_row(&post)) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+pub fn like(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Result<Bool, ServiceError>
+  intent "投稿・返信に冪等にいいねする。新規の成功だけを主体ごとに 120 回 / 3600 秒まで数える。削除済み・ブロック関係・存在しない投稿は Forbidden"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let already = actor.subject > 0 && liked_by(&service.store, post_id, actor.subject);
+  if actor.subject > 0 && !already {
+    let wait = rate_remaining(&service.like_hits, actor.subject, now, 3600, default_like_limit());
+    if wait > 0 {
+      return Err(ServiceError.RateLimited(wait));
+    }
+  }
+  match like_post(&mut service.store, &actor, &clock_snapshot(now), post_id) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  if already {
+    return Ok(true);
+  }
+  persist_like_change(&mut service, post_id, actor.subject, now, true)?;
+  rate_record(&mut service.like_hits, actor.subject, now, 3600);
+  return Ok(true);
+}
+
+pub fn unlike(service: &mut Service, sub: &Bytes, post_id: Int, now: Int) -> Result<Bool, ServiceError>
+  intent "いいねを冪等に取り消す。行を消せたときだけ反応数を減らす。取り消しは頻度に数えない"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let had = actor.subject > 0 && liked_by(&service.store, post_id, actor.subject);
+  match unlike_post(&mut service.store, &actor, post_id) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  if !had {
+    return Ok(true);
+  }
+  return persist_like_change(&mut service, post_id, actor.subject, now, false);
+}
+
+pub fn likers(service: &mut Service, sub: &Bytes, post_id: Int) -> Result<List<Int>, ServiceError>
+  intent "反応した主体の一覧。投稿者と運用者にだけ返し、それ以外は Forbidden（一般の閲覧者は件数だけ）"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let viewer = principal_of(&mut service, &sub)?;
+  return match get_post_likers(&service.store, &viewer, post_id) {
+    Ok(list) => Ok(list),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+pub fn hide(service: &mut Service, sub: &Bytes, reply_id: Int, reason: String, now: Int) -> Result<Bool, ServiceError>
+  intent "ルート投稿者が、自分の投稿に付いた返信を一般の閲覧者の一覧から外す（返信は削除しない）。冪等。ルート投稿者以外は Forbidden"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let actor = principal_of(&mut service, &sub)?;
+  let before = service.store.hidden_replies.len();
+  match hide_reply(&mut service.store, &actor, &clock_snapshot(now), reply_id, reason) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(translate(e));
+    }
+  }
+  let after = service.store.hidden_replies.len();
+  if after == before {
+    return Ok(true);
+  }
+  let mut row = List.new();
+  match service.store.hidden_replies.get(after - 1) {
+    Some(h) => {
+      row.push(Value.IntVal(h.reply_id));
+      row.push(Value.IntVal(h.root_id));
+      row.push(Value.IntVal(h.hidden_by));
+      row.push(Value.StrVal(h.reason.clone()));
+      row.push(Value.IntVal(h.hidden_at));
+    }
+    None => {
+      service.stopped = true;
+      return Err(ServiceError.Db("lost_hidden"));
+    }
+  }
+  let mut tx = begin(&mut service)?;
+  match rel_insert(&service.database, &mut tx, &"hidden_replies", &row) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
+}
+
+pub fn replies(service: &mut Service, sub: &Option<Bytes>, root_id: Int, after: Option<Cursor>, limit: Int) -> Result<Timeline, ServiceError>
+  intent "ルート直下の返信（返信への返信も同じルートに平坦に並ぶ）を時刻の昇順のキーセットで返す。非表示の返信はルート投稿者と運用者にだけ見える"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut viewer = anonymous();
+  match sub {
+    Some(id) => {
+      viewer = principal_of(&mut service, &id)?;
+    }
+    None => {}
+  }
+  return match get_replies(&service.store, &viewer, root_id, after, limit) {
+    Ok(page) => Ok(timeline_result(page)),
+    Err(e) => Err(translate(e)),
+  };
+}
+
+fn hidden_from(service: &Service, viewer: &Principal, post: &Post) -> Bool
+  intent "返信が、この閲覧者の一覧から外れるか（非表示の返信は、ルート投稿者と運用者以外には出さない）"
+  requires none
+  ensures none
+  effects none
+{
+  if post.root_id <= 0 || viewer.operator {
+    return false;
+  }
+  if !reply_hidden(&service.store, post.root_id, post.id) {
+    return false;
+  }
+  return match find_post(&service, post.root_id) {
+    Some(root) => root.author != viewer.subject,
+    None => true,
+  };
+}
+
+pub fn reconcile_likes(service: &mut Service) -> Result<Int, ServiceError>
+  intent "定期走査: 保存した反応の行数と、投稿の反応数（保存した列と契約の照合）を突き合わせ、食い違う投稿と、投稿の無い反応の数を返す。0 ならずれは無い"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut tx = begin(&mut service)?;
+  let posts = scan_all(&mut service, &mut tx, &posts_table())?;
+  let likes = scan_all(&mut service, &mut tx, &"likes")?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let mut mismatches = 0;
+  let mut matched_likes = 0;
+  let mut i = 0;
+  while i < posts.len() {
+    match posts.get(i) {
+      Some(row) => {
+        let id = int_column(&row, 0);
+        let mut rows = 0;
+        let mut k = 0;
+        while k < likes.len() {
+          match likes.get(k) {
+            Some(l) => {
+              if int_column(&l, 1) == id {
+                rows = rows + 1;
+              }
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+        matched_likes = matched_likes + rows;
+        if rows != int_column(&row, 10) || !reconcile_like_count(&service.store, id) {
+          mismatches = mismatches + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if matched_likes != likes.len() {
+    mismatches = mismatches + (likes.len() - matched_likes);
+  }
+  return Ok(mismatches);
 }

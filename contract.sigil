@@ -17810,13 +17810,21 @@ pub fn get_replies(store: &Store, viewer: &Principal, root_post_id: Int, cur: Op
   if ridx < 0 {
     return Err(ActionError.NotFound);
   }
+  let mut root_author = 0;
+  match store.posts.get(ridx) {
+    Some(rp) => {
+      root_author = rp.author;
+    }
+    None => {}
+  }
   let mut candidates = List.new();
   let mut i = 0;
   while i < store.posts.len() {
     match store.posts.get(i) {
       Some(p) => {
         if p.root_id == root_post_id {
-          let hidden = is_reply_hidden(&store, root_post_id, p.id);
+          // 非表示の返信は、ルートの投稿者と運用者には見えたままにし、一般の閲覧者の一覧からだけ外す。
+          let hidden = is_reply_hidden(&store, root_post_id, p.id) && !viewer.operator && viewer.subject != root_author;
           let blocked = viewer.subject > 0 && is_blocked_by(&store, viewer.subject, p.author);
           if !hidden && !blocked {
             let view = make_post_view(&p);
@@ -17860,4 +17868,33 @@ pub fn restore_audit(id: Int, operator_subject: Int, action: String, target_id: 
   effects none
 {
   return AuditLog { id: id, operator_subject: operator_subject, action: action, target_id: target_id, reason: reason, created_at: created_at };
+}
+
+// --- 段 4 用の公開関数（反応・非表示の行の復元と、非表示の判定） ---
+
+pub fn restore_like(post_id: Int, actor: Int, created_at: Int) -> Like
+  intent "保存済みの行から反応を復元する（段 4 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Like { post_id: post_id, actor: actor, created_at: created_at };
+}
+
+pub fn restore_hidden(root_id: Int, reply_id: Int, hidden_by: Int, reason: String, hidden_at: Int) -> HiddenReply
+  intent "保存済みの行から返信の非表示を復元する（段 4 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return HiddenReply { root_id: root_id, reply_id: reply_id, hidden_by: hidden_by, reason: reason, hidden_at: hidden_at };
+}
+
+pub fn reply_hidden(store: &Store, root_id: Int, reply_id: Int) -> Bool
+  intent "返信がルートの投稿者によって非表示にされているか"
+  requires none
+  ensures none
+  effects none
+{
+  return is_reply_hidden(&store, root_id, reply_id);
 }
