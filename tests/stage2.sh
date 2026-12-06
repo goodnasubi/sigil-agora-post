@@ -55,8 +55,11 @@ for module in rune_auth rune_users rune_sessions rune_sessions_persistent; do
 done
 cp "$repo_root"/*.sigil "$root/"
 cp "$repo_root"/tests/stage2.sigil "$root/tests/"
-if [[ ${1:-} == stage3 ]]; then
+if [[ ${1:-} == stage3 || ${1:-} == stage4 ]]; then
   cp "$repo_root"/tests/stage3.sigil "$root/tests/"
+fi
+if [[ ${1:-} == stage4 ]]; then
+  cp "$repo_root"/tests/stage4.sigil "$root/tests/"
 fi
 
 run_stage() {
@@ -83,6 +86,11 @@ run_stage() {
         sed -i '1,2d' "$report"
       done
     done
+  elif [[ $stage == stage4 ]]; then
+    # 試験は相対パスのデータベースを作るため、評価器とネイティブで別々の空のディレクトリで実行する。
+    mkdir "$scratch/eval4" "$scratch/native4"
+    (cd "$scratch/eval4" && "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out")
+    (cd "$scratch/native4" && "$scratch/$stage" > "$scratch/native.out")
   else
     "$sigil" run --root "$root" "$entry" main > "$scratch/evaluator.out"
     "$scratch/$stage" > "$scratch/native.out"
@@ -93,7 +101,10 @@ run_stage() {
   printf '%s ok (evaluator and native)\n' "$stage"
 }
 
-if [[ ${1:-} == stage3 ]]; then
+if [[ ${1:-} == stage4 ]]; then
+  run_stage stage4
+fi
+if [[ ${1:-} == stage3 || ${1:-} == stage4 ]]; then
   run_stage stage3
 fi
 run_stage stage2
