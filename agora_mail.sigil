@@ -3,10 +3,12 @@ module agora_mail
   trust none
 
 use agora_service.OutboxEntry;
+use agora_service.PersistedMailBatch;
 use agora_service.Service;
 use agora_service.ServiceError;
-use agora_service.mark_outbox_enqueued;
-use agora_service.pending_outbox;
+use agora_service.mark_batch_enqueued;
+use agora_service.pending_mail_batches;
+use agora_service.seal_pending_outbox;
 use contract.NotificationKind;
 use herald_persistence.QueueStore;
 use herald_persistence.StoreError;
@@ -247,25 +249,35 @@ pub fn build_raven_envelope(batch: &MailBatch, from_address: &String, base_url: 
   return json;
 }
 
+pub fn build_persisted_envelope(batch: &PersistedMailBatch, from_address: &String, base_url: &String) -> Bytes
+  intent "永続化済みの不変メールバッチから raven-mail の raven.send 向け JSON 封筒を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let tmp = MailBatch { outbox_ids: List.new(), idempotency_key: batch.idempotency_key.clone(), recipient: batch.recipient, recipient_email: batch.recipient_email.clone(), kind: batch.kind.clone(), count: batch.count, first_created_at: batch.first_created_at };
+  return build_raven_envelope(&tmp, &from_address, &base_url);
+}
+
 pub fn dispatch_outbox(service: &mut Service, queue: &mut QueueStore, from_address: &String, base_url: &String, window_seconds: Int, now: Int) -> Result<Int, DispatchError>
-  intent "未投入の送信待ちレコードを要約して herald-queue の raven.send へ投入し、投入済みとして記録する"
+  intent "未確定の送信待ちレコードを不変バッチとして永続化した後に herald-queue の raven.send へ投入し、投入済みとして記録する"
   requires none
   ensures none
   effects fs
 {
-  let entries = pending_outbox(&mut service).map_err(|e| DispatchError.Service(e))?;
-  if entries.len() == 0 {
+  let _ = seal_pending_outbox(&mut service, window_seconds, now).map_err(|e| DispatchError.Service(e))?;
+  let batches = pending_mail_batches(&mut service).map_err(|e| DispatchError.Service(e))?;
+  if batches.len() == 0 {
     return Ok(0);
   }
-  let batches = summarize_outbox(&entries, window_seconds);
   let mut dispatched = 0;
   let mut i = 0;
   while i < batches.len() {
     match batches.get(i) {
       Some(batch) => {
-        let payload = build_raven_envelope(&batch, &from_address, &base_url);
+        let payload = build_persisted_envelope(&batch, &from_address, &base_url);
         let _ = enqueue_job(&mut queue, now, payload, 0, None).map_err(|e| DispatchError.Queue(e))?;
-        let _ = mark_outbox_enqueued(&mut service, &batch.outbox_ids, now).map_err(|e| DispatchError.Service(e))?;
+        let _ = mark_batch_enqueued(&mut service, batch.batch_id, now).map_err(|e| DispatchError.Service(e))?;
         dispatched = dispatched + 1;
       }
       None => {}

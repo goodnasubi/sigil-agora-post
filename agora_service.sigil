@@ -136,6 +136,7 @@ pub struct Service {
   operators: List<Bytes>,
   next_subject: Int,
   next_outbox_id: Int,
+  next_batch_id: Int,
   post_limit: Int,
   post_window: Int,
   post_hits: List<RateEntry>,
@@ -711,6 +712,8 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   let hidden_rows = scan_all(&mut service, &mut tx, &"hidden_replies")?;
   let notif_rows = scan_all(&mut service, &mut tx, &"notifications")?;
   let outbox_rows = scan_all(&mut service, &mut tx, &"mail_outbox")?;
+  let meta_rows = scan_all(&mut service, &mut tx, &"notification_meta")?;
+  let batch_rows = scan_all(&mut service, &mut tx, &"mail_batches")?;
   let _ = tx_rollback(&mut tx, &mut service.database);
 
   let mut store = new_store();
@@ -769,6 +772,21 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
     }
     notif_at = notif_at + 1;
   }
+  let mut meta_at = 0;
+  while meta_at < meta_rows.len() {
+    match meta_rows.get(meta_at) {
+      Some(row) => {
+        if str_column(&row, 0) == "next_notification_id" {
+          let hwm = int_column(&row, 1);
+          if hwm > next_notif {
+            next_notif = hwm;
+          }
+        }
+      }
+      None => {}
+    }
+    meta_at = meta_at + 1;
+  }
   store.next_notification_id = next_notif;
   let mut next_outbox = 1;
   let mut outbox_at = 0;
@@ -783,6 +801,20 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
       None => {}
     }
     outbox_at = outbox_at + 1;
+  }
+  let mut next_batch = 1;
+  let mut batch_at = 0;
+  while batch_at < batch_rows.len() {
+    match batch_rows.get(batch_at) {
+      Some(row) => {
+        let bid = int_column(&row, 0);
+        if bid >= next_batch {
+          next_batch = bid + 1;
+        }
+      }
+      None => {}
+    }
+    batch_at = batch_at + 1;
   }
   let mut i = 0;
   while i < post_rows.len() {
@@ -847,6 +879,7 @@ fn load_state(service: &mut Service) -> Result<Bool, ServiceError>
   service.store = store;
   service.next_subject = next_subject;
   service.next_outbox_id = next_outbox;
+  service.next_batch_id = next_batch;
   return Ok(true);
 }
 
@@ -863,7 +896,7 @@ pub fn open_service(dir: String, operators: List<Bytes>, post_limit: Int, post_w
     Ok(d) => Ok(d),
     Err(e) => Err(ServiceError.Db(error_kind_name(&e))),
   };
-  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, next_outbox_id: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
+  let mut service = Service { database: opened?, stopped: false, store: new_store(), operators: operators, next_subject: 1, next_outbox_id: 1, next_batch_id: 1, post_limit: post_limit, post_window: post_window, post_hits: List.new(), follow_hits: List.new(), reply_hits: List.new(), like_hits: List.new() };
   let mut tx = begin(&mut service)?;
   let found = match rel_table_exists(&service.database, &mut tx, &posts_table()) {
     Ok(f) => Ok(f),
@@ -2561,60 +2594,112 @@ fn outbox_from_row(row: &List<Value>) -> OutboxEntry
 }
 
 fn migrate_notifications(service: &mut Service) -> Result<Bool, ServiceError>
-  intent "段 4 までのデータを保ったまま、通知・メール通知設定・送信待ちの表を一度だけ同時に作る"
+  intent "段 4 までのデータを保ったまま、通知・メール通知設定・送信待ち・採番高水位・不変メールバッチの表を一度だけ同時に作る"
   requires none
   ensures none
   effects fs
 {
   let mut tx = begin(&mut service)?;
+  let mut has_notifs = false;
   match rel_table_exists(&service.database, &mut tx, &"notifications") {
-    Ok(true) => {
-      let _ = tx_rollback(&mut tx, &mut service.database);
-      return Ok(true);
+    Ok(v) => {
+      has_notifs = v;
     }
-    Ok(false) => {}
     Err(e) => {
       return Err(abandon(&mut service, &mut tx, &e));
     }
   }
-  let mut notifs = List.new();
-  notifs.push(column("id", tag_int()));
-  notifs.push(column("recipient", tag_int()));
-  notifs.push(column("kind", tag_int()));
-  notifs.push(column("actor", tag_int()));
-  notifs.push(column("target_post_id", tag_int()));
-  notifs.push(column("created_at", tag_int()));
-  notifs.push(column("read", tag_int()));
-  match rel_create_table(&service.database, &mut tx, &"notifications", &notifs, &"id") {
-    Ok(_) => {}
+  let mut has_meta = false;
+  match rel_table_exists(&service.database, &mut tx, &"notification_meta") {
+    Ok(v) => {
+      has_meta = v;
+    }
     Err(e) => {
       return Err(abandon(&mut service, &mut tx, &e));
     }
   }
-  let mut prefs = List.new();
-  prefs.push(column("subject", tag_int()));
-  prefs.push(column("email_enabled", tag_int()));
-  prefs.push(column("email_address", tag_str()));
-  match rel_create_table(&service.database, &mut tx, &"notification_prefs", &prefs, &"subject") {
-    Ok(_) => {}
+  let mut has_batches = false;
+  match rel_table_exists(&service.database, &mut tx, &"mail_batches") {
+    Ok(v) => {
+      has_batches = v;
+    }
     Err(e) => {
       return Err(abandon(&mut service, &mut tx, &e));
     }
   }
-  let mut outbox = List.new();
-  outbox.push(column("outbox_id", tag_int()));
-  outbox.push(column("idempotency_key", tag_str()));
-  outbox.push(column("recipient", tag_int()));
-  outbox.push(column("recipient_email", tag_str()));
-  outbox.push(column("kind", tag_int()));
-  outbox.push(column("target_post_id", tag_int()));
-  outbox.push(column("created_at", tag_int()));
-  outbox.push(column("status", tag_int()));
-  outbox.push(column("enqueued_at", tag_int()));
-  match rel_create_table(&service.database, &mut tx, &"mail_outbox", &outbox, &"outbox_id") {
-    Ok(_) => {}
-    Err(e) => {
-      return Err(abandon(&mut service, &mut tx, &e));
+  if has_notifs && has_meta && has_batches {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(true);
+  }
+  if !has_notifs {
+    let mut notifs = List.new();
+    notifs.push(column("id", tag_int()));
+    notifs.push(column("recipient", tag_int()));
+    notifs.push(column("kind", tag_int()));
+    notifs.push(column("actor", tag_int()));
+    notifs.push(column("target_post_id", tag_int()));
+    notifs.push(column("created_at", tag_int()));
+    notifs.push(column("read", tag_int()));
+    match rel_create_table(&service.database, &mut tx, &"notifications", &notifs, &"id") {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(abandon(&mut service, &mut tx, &e));
+      }
+    }
+    let mut prefs = List.new();
+    prefs.push(column("subject", tag_int()));
+    prefs.push(column("email_enabled", tag_int()));
+    prefs.push(column("email_address", tag_str()));
+    match rel_create_table(&service.database, &mut tx, &"notification_prefs", &prefs, &"subject") {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(abandon(&mut service, &mut tx, &e));
+      }
+    }
+    let mut outbox = List.new();
+    outbox.push(column("outbox_id", tag_int()));
+    outbox.push(column("idempotency_key", tag_str()));
+    outbox.push(column("recipient", tag_int()));
+    outbox.push(column("recipient_email", tag_str()));
+    outbox.push(column("kind", tag_int()));
+    outbox.push(column("target_post_id", tag_int()));
+    outbox.push(column("created_at", tag_int()));
+    outbox.push(column("status", tag_int()));
+    outbox.push(column("enqueued_at", tag_int()));
+    match rel_create_table(&service.database, &mut tx, &"mail_outbox", &outbox, &"outbox_id") {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(abandon(&mut service, &mut tx, &e));
+      }
+    }
+  }
+  if !has_meta {
+    let mut meta = List.new();
+    meta.push(column("key", tag_str()));
+    meta.push(column("value", tag_int()));
+    match rel_create_table(&service.database, &mut tx, &"notification_meta", &meta, &"key") {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(abandon(&mut service, &mut tx, &e));
+      }
+    }
+  }
+  if !has_batches {
+    let mut batches = List.new();
+    batches.push(column("batch_id", tag_int()));
+    batches.push(column("idempotency_key", tag_str()));
+    batches.push(column("recipient", tag_int()));
+    batches.push(column("recipient_email", tag_str()));
+    batches.push(column("kind", tag_int()));
+    batches.push(column("count", tag_int()));
+    batches.push(column("first_created_at", tag_int()));
+    batches.push(column("enqueued", tag_int()));
+    batches.push(column("enqueued_at", tag_int()));
+    match rel_create_table(&service.database, &mut tx, &"mail_batches", &batches, &"batch_id") {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(abandon(&mut service, &mut tx, &e));
+      }
     }
   }
   return commit(&mut service, &mut tx);
@@ -2633,12 +2718,50 @@ fn read_email_pref_in_tx(service: &mut Service, tx: &mut Tx, subject: Int) -> Re
   };
 }
 
-fn persist_new_notifications(service: &mut Service, tx: &mut Tx, prev_len: Int) -> Result<Bool, ServiceError>
-  intent "契約が新たに積んだ通知を notifications 表へ保存し、メール設定が有効な宛先には同じトランザクションで mail_outbox へ送信待ちレコードを積む"
+fn persist_notification_hwm(service: &mut Service, tx: &mut Tx, next_id: Int) -> Result<Bool, ServiceError>
+  intent "通知 ID の採番高水位を notification_meta 表へ保存する（期限切れ回収後も ID 再利用を防ぐ）"
   requires none
   ensures none
   effects fs
 {
+  let mut row = List.new();
+  row.push(Value.StrVal("next_notification_id"));
+  row.push(Value.IntVal(next_id));
+  let mut exists = false;
+  match rel_get(&service.database, &mut tx, &"notification_meta", &Value.StrVal("next_notification_id")) {
+    Ok(Some(_)) => {
+      exists = true;
+    }
+    Ok(None) => {}
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  if exists {
+    match rel_replace(&service.database, &mut tx, &"notification_meta", &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  } else {
+    match rel_insert(&service.database, &mut tx, &"notification_meta", &row) {
+      Ok(_) => {}
+      Err(e) => {
+        return Err(stop_after_failure(&mut service, &mut tx, &e));
+      }
+    }
+  }
+  return Ok(true);
+}
+
+fn persist_new_notifications(service: &mut Service, tx: &mut Tx, prev_len: Int) -> Result<Bool, ServiceError>
+  intent "契約が新たに積んだ通知を notifications 表へ保存し、採番高水位を更新し、メール設定が有効な宛先には同じトランザクションで mail_outbox へ送信待ちレコードを積む"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut added = false;
   let mut i = prev_len;
   while i < service.store.notifications.len() {
     let mut opt_n = None;
@@ -2650,6 +2773,7 @@ fn persist_new_notifications(service: &mut Service, tx: &mut Tx, prev_len: Int) 
     }
     match opt_n {
       Some(n) => {
+        added = true;
         match rel_insert(&service.database, &mut tx, &"notifications", &notification_row(&n)) {
           Ok(_) => {}
           Err(e) => {
@@ -2676,6 +2800,10 @@ fn persist_new_notifications(service: &mut Service, tx: &mut Tx, prev_len: Int) 
       None => {}
     }
     i = i + 1;
+  }
+  if added {
+    let next_id = service.store.next_notification_id;
+    persist_notification_hwm(&mut service, &mut tx, next_id)?;
   }
   return Ok(true);
 }
@@ -2897,6 +3025,9 @@ pub fn set_email_notification(service: &mut Service, sub: &Bytes, enabled: Bool,
     return Err(ServiceError.InvalidInput);
   }
   let actor = principal_of(&mut service, &sub)?;
+  if actor.subject <= 0 {
+    return Err(ServiceError.Forbidden);
+  }
   let mut row = List.new();
   row.push(Value.IntVal(actor.subject));
   let mut flag = 0;
@@ -2944,6 +3075,9 @@ pub fn get_email_notification(service: &mut Service, sub: &Bytes) -> Result<Emai
     return Err(ServiceError.Stopped);
   }
   let actor = principal_of(&mut service, &sub)?;
+  if actor.subject <= 0 {
+    return Err(ServiceError.Forbidden);
+  }
   let mut tx = begin(&mut service)?;
   let mut pref = EmailNotificationPref { subject: actor.subject, enabled: false, email: "" };
   match rel_get(&service.database, &mut tx, &"notification_prefs", &Value.IntVal(actor.subject)) {
@@ -3037,4 +3171,234 @@ pub fn mark_outbox_enqueued(service: &mut Service, outbox_ids: &List<Int>, now: 
   }
   commit(&mut service, &mut tx)?;
   return Ok(marked);
+}
+
+pub struct PersistedMailBatch {
+  batch_id: Int,
+  idempotency_key: String,
+  recipient: Int,
+  recipient_email: String,
+  kind: NotificationKind,
+  count: Int,
+  first_created_at: Int,
+  enqueued: Bool,
+  enqueued_at: Int,
+}
+
+fn same_notif_kind(a: &NotificationKind, b: &NotificationKind) -> Bool
+  intent "通知の種類が一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    NotificationKind.Followed => match b {
+      NotificationKind.Followed => true,
+      _ => false,
+    },
+    NotificationKind.Liked => match b {
+      NotificationKind.Liked => true,
+      _ => false,
+    },
+    NotificationKind.Replied => match b {
+      NotificationKind.Replied => true,
+      _ => false,
+    },
+  };
+}
+
+fn batch_row(batch: &PersistedMailBatch) -> List<Value>
+  intent "不変メールバッチを関係表の 1 行に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(batch.batch_id));
+  row.push(Value.StrVal(batch.idempotency_key.clone()));
+  row.push(Value.IntVal(batch.recipient));
+  row.push(Value.StrVal(batch.recipient_email.clone()));
+  row.push(Value.IntVal(notif_kind_code(&batch.kind)));
+  row.push(Value.IntVal(batch.count));
+  row.push(Value.IntVal(batch.first_created_at));
+  let mut flag = 0;
+  if batch.enqueued {
+    flag = 1;
+  }
+  row.push(Value.IntVal(flag));
+  row.push(Value.IntVal(batch.enqueued_at));
+  return row;
+}
+
+fn batch_from_row(row: &List<Value>) -> PersistedMailBatch
+  intent "関係表の 1 行から不変メールバッチを復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return PersistedMailBatch { batch_id: int_column(&row, 0), idempotency_key: str_column(&row, 1), recipient: int_column(&row, 2), recipient_email: str_column(&row, 3), kind: notif_kind_from(int_column(&row, 4)), count: int_column(&row, 5), first_created_at: int_column(&row, 6), enqueued: int_column(&row, 7) != 0, enqueued_at: int_column(&row, 8) };
+}
+
+pub fn seal_pending_outbox(service: &mut Service, window_seconds: Int, now: Int) -> Result<Int, ServiceError>
+  intent "未確定の送信待ちレコードを時間の窓で要約し、enqueue の前に不変の mail_batches 行として確定・永続化する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 || window_seconds < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut tx = begin(&mut service)?;
+  let rows = scan_all(&mut service, &mut tx, &"mail_outbox")?;
+  let mut pending = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let entry = outbox_from_row(&row);
+        if !entry.enqueued {
+          pending.push(entry);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if pending.len() == 0 {
+    let _ = tx_rollback(&mut tx, &mut service.database);
+    return Ok(0);
+  }
+  let mut batches: List<PersistedMailBatch> = List.new();
+  let mut j = 0;
+  while j < pending.len() {
+    match pending.get(j) {
+      Some(entry) => {
+        let mut merged = false;
+        let mut b = 0;
+        while b < batches.len() && !merged {
+          match batches.get_mut(b) {
+            Some(batch) => {
+              let diff = entry.created_at - batch.first_created_at;
+              if batch.recipient == entry.recipient && same_notif_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
+                batch.count = batch.count + 1;
+                merged = true;
+              }
+            }
+            None => {}
+          }
+          b = b + 1;
+        }
+        if !merged {
+          let bid = service.next_batch_id;
+          service.next_batch_id = service.next_batch_id + 1;
+          batches.push(PersistedMailBatch { batch_id: bid, idempotency_key: entry.idempotency_key.clone(), recipient: entry.recipient, recipient_email: entry.recipient_email.clone(), kind: entry.kind.clone(), count: 1, first_created_at: entry.created_at, enqueued: false, enqueued_at: 0 });
+        }
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  let mut k = 0;
+  while k < batches.len() {
+    match batches.get(k) {
+      Some(batch) => {
+        match rel_insert(&service.database, &mut tx, &"mail_batches", &batch_row(&batch)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  let mut m = 0;
+  while m < pending.len() {
+    match pending.get(m) {
+      Some(entry) => {
+        let mut sealed = OutboxEntry { id: entry.id, idempotency_key: entry.idempotency_key.clone(), recipient: entry.recipient, recipient_email: entry.recipient_email.clone(), kind: entry.kind.clone(), target_post_id: entry.target_post_id, created_at: entry.created_at, enqueued: true, enqueued_at: now };
+        match rel_replace(&service.database, &mut tx, &"mail_outbox", &outbox_row(&sealed)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+      None => {}
+    }
+    m = m + 1;
+  }
+  commit(&mut service, &mut tx)?;
+  return Ok(batches.len());
+}
+
+pub fn pending_mail_batches(service: &mut Service) -> Result<List<PersistedMailBatch>, ServiceError>
+  intent "未投入の不変メールバッチ一覧を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut tx = begin(&mut service)?;
+  let rows = scan_all(&mut service, &mut tx, &"mail_batches")?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  let mut batches = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(row) => {
+        let batch = batch_from_row(&row);
+        if !batch.enqueued {
+          batches.push(batch);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(batches);
+}
+
+pub fn mark_batch_enqueued(service: &mut Service, batch_id: Int, now: Int) -> Result<Bool, ServiceError>
+  intent "指定した不変メールバッチを投入済みとして記録する"
+  requires none
+  ensures none
+  effects fs
+{
+  if now < 0 {
+    return Err(ServiceError.InvalidInput);
+  }
+  if service.stopped {
+    return Err(ServiceError.Stopped);
+  }
+  let mut tx = begin(&mut service)?;
+  match rel_get(&service.database, &mut tx, &"mail_batches", &Value.IntVal(batch_id)) {
+    Ok(Some(row)) => {
+      let mut batch = batch_from_row(&row);
+      if !batch.enqueued {
+        batch.enqueued = true;
+        batch.enqueued_at = now;
+        match rel_replace(&service.database, &mut tx, &"mail_batches", &batch_row(&batch)) {
+          Ok(_) => {}
+          Err(e) => {
+            return Err(stop_after_failure(&mut service, &mut tx, &e));
+          }
+        }
+      }
+    }
+    Ok(None) => {
+      let _ = tx_rollback(&mut tx, &mut service.database);
+      return Err(ServiceError.NotFound);
+    }
+    Err(e) => {
+      return Err(stop_after_failure(&mut service, &mut tx, &e));
+    }
+  }
+  return commit(&mut service, &mut tx);
 }

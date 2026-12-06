@@ -7,8 +7,10 @@ use agora_auth.close_auth;
 use agora_auth.open_auth;
 use agora_auth.sign_up;
 use agora_auth.start_session;
+use agora_mail.build_persisted_envelope;
 use agora_mail.default_summary_window_seconds;
 use agora_mail.dispatch_outbox;
+use agora_service.ServiceError;
 use agora_service.block;
 use agora_service.close_service;
 use agora_service.create_post;
@@ -22,8 +24,10 @@ use agora_service.mark_read;
 use agora_service.mark_read_until;
 use agora_service.notifications;
 use agora_service.open_service;
+use agora_service.pending_mail_batches;
 use agora_service.pending_outbox;
 use agora_service.purge_notifications;
+use agora_service.seal_pending_outbox;
 use agora_service.set_email_notification;
 use agora_service.unfollow;
 use agora_service.unlike;
@@ -32,6 +36,7 @@ use contract.NotificationKind;
 use herald_persistence.ack_job;
 use herald_persistence.close_persistent;
 use herald_persistence.dequeue_job;
+use herald_persistence.enqueue_job;
 use herald_persistence.open_persistent;
 use raven_envelope.decode_message;
 use raven_envelope.parse_envelope;
@@ -361,6 +366,139 @@ fn test_external_delivery() -> Result<Bool, Int>
   return Ok(true);
 }
 
+fn test_p2_review_fixes() -> Result<Bool, Int>
+  intent "PR #11 レビュー P2 指摘 3 件（未解決 subject 拒否・不変バッチ永続化・通知 ID 高水位保持）を検証する"
+  requires none
+  ensures none
+  effects console, fs, random
+{
+  // 1. 未解決 subject（プロフィール未作成の認証ユーザー）はメール通知設定の取得・保存とも Forbidden
+  let mut svc = open_service("stage5-p2-fixes", List.new(), 30, 3600).map_err(|e| 110)?;
+  let ghost = sub(999);
+  let set_ghost_forbidden = match set_email_notification(&mut svc, &ghost, true, "ghost@example.test") {
+    Err(ServiceError.Forbidden) => true,
+    _ => false,
+  };
+  let _ = verify(set_ghost_forbidden, "unresolved subject rejected by set_email_notification")?;
+  let get_ghost_forbidden = match get_email_notification(&mut svc, &ghost) {
+    Err(ServiceError.Forbidden) => true,
+    _ => false,
+  };
+  let _ = verify(get_ghost_forbidden, "unresolved subject rejected by get_email_notification")?;
+
+  // 2. enqueue 成功後・mark_batch_enqueued コミット前の停止でも、不変バッチにより新規通知が元キーに混ざらず配送される
+  let alice = sub(1);
+  let bob = sub(2);
+  let carol = sub(3);
+  let _ = create_profile(&mut svc, &alice, &"alice", &"Alice", 5000).map_err(|e| 111)?;
+  let _ = create_profile(&mut svc, &bob, &"bob", &"Bob", 5000).map_err(|e| 112)?;
+  let _ = create_profile(&mut svc, &carol, &"carol", &"Carol", 5000).map_err(|e| 113)?;
+  let _ = set_email_notification(&mut svc, &alice, true, "alice@example.test").map_err(|e| 114)?;
+
+  let post_id = create_post(&mut svc, &alice, &"op-p2-post", &"post body", 5010).map_err(|e| 115)?;
+  let _ = like(&mut svc, &bob, post_id, 5020).map_err(|e| 116)?;
+
+  // バッチ 1 を確定して herald-queue へ投入し Raven で配送済みにするが、mark_batch_enqueued 前に停止した状態を模擬
+  let sealed1 = seal_pending_outbox(&mut svc, default_summary_window_seconds(), 5025).map_err(|e| 117)?;
+  let _ = verify(sealed1 == 1, "first batch sealed")?;
+  let pending_b1 = pending_mail_batches(&mut svc).map_err(|e| 118)?;
+  let _ = verify(pending_b1.len() == 1, "one pending immutable batch")?;
+  let mut queue = open_persistent("stage5-p2-herald", "p2-herald-key001".as_bytes(), 5025).map_err(|e| 119)?;
+  let mut records = open_records("stage5-p2-raven", "p2-raven-key0001".as_bytes()).map_err(|e| 120)?;
+  match pending_b1.get(0) {
+    Some(b1) => {
+      let payload1 = build_persisted_envelope(&b1, &"notify@buzz.example.test", &"https://buzz.example.test");
+      let _ = enqueue_job(&mut queue, 5025, payload1, 0, None).map_err(|e| 121)?;
+    }
+    None => {
+      return Err(122);
+    }
+  }
+  match dequeue_job(&mut queue, 5026, 30).map_err(|e| 123)? {
+    Some(d1) => {
+      let env1 = parse_envelope(&d1.payload).map_err(|e| 124)?;
+      let msg1 = decode_message(&env1).map_err(|e| 125)?;
+      let adm1 = admit_job(&mut records, &env1.mail_id, &env1.idempotency_key, &msg1, d1.id, 5026).map_err(|e| 126)?;
+      let _ = verify(adm1, "original batch delivered before crash")?;
+      let _ = finish(&mut records, &env1.mail_id, &SendOutcome.Delivered(250), 5027).map_err(|e| 127)?;
+      let _ = ack_job(&mut queue, 5028, d1.id, &d1.lease_token).map_err(|e| 128)?;
+    }
+    None => {
+      return Err(129);
+    }
+  }
+  // mark_batch_enqueued せずにサービスを再起動（クラッシュ模擬）
+  let _ = close_service(svc).map_err(|e| 130)?;
+  let mut svc2 = open_service("stage5-p2-fixes", List.new(), 30, 3600).map_err(|e| 131)?;
+
+  // 同じ集約ウィンドウ内（+10 秒）に新規通知（carol のいいね）が発生
+  let _ = like(&mut svc2, &carol, post_id, 5030).map_err(|e| 132)?;
+  let dispatched = dispatch_outbox(&mut svc2, &mut queue, &"notify@buzz.example.test", &"https://buzz.example.test", default_summary_window_seconds(), 5035).map_err(|e| 133)?;
+  let _ = verify(dispatched == 2, "retried original batch + new immutable batch dispatched separately")?;
+
+  // 1 通目（元バッチの再送）は Raven で重複排除され、2 通目（新規バッチ）は別キーで新規受付される
+  let mut admitted_count = 0;
+  let mut suppressed_count = 0;
+  let mut k = 0;
+  while k < 2 {
+    let ts = 5040 + k * 10;
+    match dequeue_job(&mut queue, ts, 30).map_err(|e| 134)? {
+      Some(d) => {
+        let env = parse_envelope(&d.payload).map_err(|e| 135)?;
+        let msg = decode_message(&env).map_err(|e| 136)?;
+        if admit_job(&mut records, &env.mail_id, &env.idempotency_key, &msg, d.id, ts).map_err(|e| 137)? {
+          admitted_count = admitted_count + 1;
+          let _ = finish(&mut records, &env.mail_id, &SendOutcome.Delivered(250), ts + 1).map_err(|e| 138)?;
+        } else {
+          suppressed_count = suppressed_count + 1;
+        }
+        let _ = ack_job(&mut queue, ts + 2, d.id, &d.lease_token).map_err(|e| 139)?;
+      }
+      None => {
+        return Err(140);
+      }
+    }
+    k = k + 1;
+  }
+  let _ = verify(suppressed_count == 1 && admitted_count == 1, "original batch deduplicated and new notification delivered")?;
+  let _ = close_records(records).map_err(|e| 141)?;
+  let _ = close_persistent(queue).map_err(|e| 142)?;
+
+  // 3. purge_notifications で全消去して再起動しても通知 ID 高水位が保持され再利用されない
+  let list_before_purge = notifications(&mut svc2, &alice, 5050).map_err(|e| 143)?;
+  let max_id_before = match list_before_purge.items.get(0) {
+    Some(n) => n.id,
+    None => 0,
+  };
+  let _ = verify(max_id_before >= 2, "max notification id before purge >= 2")?;
+  let expired_ts = 5050 + 90 * 86400 + 100;
+  let purged = purge_notifications(&mut svc2, expired_ts).map_err(|e| 144)?;
+  let _ = verify(purged >= 2, "all notifications purged")?;
+  let _ = close_service(svc2).map_err(|e| 145)?;
+
+  // 再起動後に新規通知を発行 -> 過去の最大 ID より大きい ID が採番される
+  let mut svc3 = open_service("stage5-p2-fixes", List.new(), 30, 3600).map_err(|e| 146)?;
+  let _ = follow(&mut svc3, &bob, &alice, expired_ts + 10).map_err(|e| 147)?;
+  let list_after_restart = notifications(&mut svc3, &alice, expired_ts + 20).map_err(|e| 148)?;
+  let _ = verify(list_after_restart.items.len() == 1, "new notification created after purge + restart")?;
+  let new_id = match list_after_restart.items.get(0) {
+    Some(n) => n.id,
+    None => 0,
+  };
+  let _ = verify(new_id > max_id_before, "new notification id strictly greater than purged high-water mark")?;
+
+  // 期限切れ通知の旧 ID への遅延 mark_read は NotFound となり、新規通知を既読にしない
+  let stale_not_found = match mark_read(&mut svc3, &alice, 1) {
+    Err(ServiceError.NotFound) => true,
+    _ => false,
+  };
+  let _ = verify(stale_not_found, "delayed mark_read on expired id returns NotFound")?;
+  let unread_after = unread_count(&mut svc3, &alice, expired_ts + 30).map_err(|e| 149)?;
+  let _ = verify(unread_after == 1, "new notification remains unread")?;
+  let _ = close_service(svc3).map_err(|e| 150)?;
+  return Ok(true);
+}
+
 pub fn main() -> Int
   intent "段 5（通知と外部配送）の自動試験を実行する"
   requires none
@@ -380,6 +518,12 @@ pub fn main() -> Int
     }
   }
   match test_external_delivery() {
+    Ok(_) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  match test_p2_review_fixes() {
     Ok(_) => {}
     Err(code) => {
       return code;
