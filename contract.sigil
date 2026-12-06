@@ -17898,3 +17898,14 @@ pub fn reply_hidden(store: &Store, root_id: Int, reply_id: Int) -> Bool
 {
   return is_reply_hidden(&store, root_id, reply_id);
 }
+
+// --- 段 5 用の公開関数（通知の行の復元） ---
+
+pub fn restore_notification(id: Int, recipient: Int, kind: NotificationKind, actor: Int, target_post_id: Int, created_at: Int, read: Bool) -> Notification
+  intent "保存済みの行から通知を復元する（段 5 の永続化層用。検証はしない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Notification { id: id, recipient: recipient, kind: kind, actor: actor, target_post_id: target_post_id, created_at: created_at, read: read };
+}

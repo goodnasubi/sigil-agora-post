@@ -1,0 +1,288 @@
+module agora_mail
+  targets server
+  trust none
+
+use agora_service.OutboxEntry;
+use agora_service.PersistedMailBatch;
+use agora_service.Service;
+use agora_service.ServiceError;
+use agora_service.mark_batch_enqueued;
+use agora_service.pending_mail_batches;
+use agora_service.seal_pending_outbox;
+use contract.NotificationKind;
+use herald_persistence.QueueStore;
+use herald_persistence.StoreError;
+use herald_persistence.enqueue_job;
+
+// ADR 0082 実装段 5: 外部へのメール通知配送（herald-queue の raven.send 入口への投入）。
+//
+// - 送信待ちレコード（mail_outbox）を読み、同じ宛先・同じ種類で時間の窓内の通知を要約 1 通にまとめる。
+// - メール本文には投稿の本文を載せず、通知の種類と画面への URL にとどめる。
+// - 送信待ちレコードの ID を冪等キーとして JSON 封筒（raven-mail 形式）を herald-queue へ投入する。
+// - 配送が失敗しても画面の通知には影響せず、復旧後に未投入レコードを再投入できる。
+
+pub enum DispatchError {
+  Service(ServiceError),
+  Queue(StoreError),
+}
+
+pub struct MailBatch {
+  outbox_ids: List<Int>,
+  idempotency_key: String,
+  recipient: Int,
+  recipient_email: String,
+  kind: NotificationKind,
+  count: Int,
+  first_created_at: Int,
+}
+
+pub fn default_summary_window_seconds() -> Int
+  intent "同じ宛先・同じ種類の通知をメール要約 1 通にまとめる既定の時間の窓（秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 300;
+}
+
+fn same_kind(a: &NotificationKind, b: &NotificationKind) -> Bool
+  intent "通知の種類が一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    NotificationKind.Followed => match b {
+      NotificationKind.Followed => true,
+      _ => false,
+    },
+    NotificationKind.Liked => match b {
+      NotificationKind.Liked => true,
+      _ => false,
+    },
+    NotificationKind.Replied => match b {
+      NotificationKind.Replied => true,
+      _ => false,
+    },
+  };
+}
+
+fn kind_label(kind: &NotificationKind) -> String
+  intent "メールの件名・本文に載せる通知の種類のラベル（投稿本文は含めない）"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind {
+    NotificationKind.Followed => "follow",
+    NotificationKind.Liked => "like",
+    NotificationKind.Replied => "reply",
+  };
+}
+
+fn int_decimal(n: Int) -> String
+  intent "非負整数を 10 進数文字列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n <= 0 {
+    return "0";
+  }
+  let mut digits = Bytes.new();
+  let mut v = n;
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut out = Bytes.new();
+  let mut i = digits.byte_len() - 1;
+  while i >= 0 {
+    match digits.get(i) {
+      Some(b) => {
+        out.push(b);
+      }
+      None => {}
+    }
+    i = i - 1;
+  }
+  return out.to_string_utf8().unwrap_or("0");
+}
+
+fn append_bytes(buf: &mut Bytes, text: &String)
+  intent "UTF-8 文字列のバイト列を末尾へ追加する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    match bytes.get(i) {
+      Some(b) => {
+        buf.push(b);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+fn append_json_escaped(buf: &mut Bytes, text: &String)
+  intent "JSON 文字列リテラルの中身として安全にエスケープして追加する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    match bytes.get(i) {
+      Some(b) => {
+        if b == 34 || b == 92 {
+          buf.push(92);
+          buf.push(b);
+        } else {
+          if b == 10 {
+            buf.push(92);
+            buf.push(110);
+          } else {
+            if b == 13 {
+              buf.push(92);
+              buf.push(114);
+            } else {
+              if b == 9 {
+                buf.push(92);
+                buf.push(116);
+              } else {
+                buf.push(b);
+              }
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+pub fn summarize_outbox(entries: &List<OutboxEntry>, window_seconds: Int) -> List<MailBatch>
+  intent "同じ宛先・同じ種類で時間の窓内に発生した送信待ちレコードを要約 1 通のバッチへまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut batches: List<MailBatch> = List.new();
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        let mut merged = false;
+        let mut b = 0;
+        while b < batches.len() && !merged {
+          match batches.get_mut(b) {
+            Some(batch) => {
+              let diff = entry.created_at - batch.first_created_at;
+              if batch.recipient == entry.recipient && batch.recipient_email == entry.recipient_email && same_kind(&batch.kind, &entry.kind) && diff >= 0 && diff <= window_seconds {
+                batch.outbox_ids.push(entry.id);
+                batch.count = batch.count + 1;
+                merged = true;
+              }
+            }
+            None => {}
+          }
+          b = b + 1;
+        }
+        if !merged {
+          let mut ids = List.new();
+          ids.push(entry.id);
+          batches.push(MailBatch { outbox_ids: ids, idempotency_key: entry.idempotency_key.clone(), recipient: entry.recipient, recipient_email: entry.recipient_email.clone(), kind: entry.kind.clone(), count: 1, first_created_at: entry.created_at });
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return batches;
+}
+
+pub fn build_raven_envelope(batch: &MailBatch, from_address: &String, base_url: &String) -> Bytes
+  intent "raven-mail の raven.send キュー入口向け JSON 封筒を組み立てる。投稿本文は載せず通知の種類と画面 URL のみとする"
+  requires none
+  ensures none
+  effects none
+{
+  let label = kind_label(&batch.kind);
+  let mut subject = Bytes.new();
+  append_bytes(&mut subject, &"Sigil Buzz: ");
+  append_bytes(&mut subject, &int_decimal(batch.count));
+  append_bytes(&mut subject, &" ");
+  append_bytes(&mut subject, &label);
+  append_bytes(&mut subject, &" notification(s)");
+  let subject_str = subject.to_string_utf8().unwrap_or("Sigil Buzz notification");
+
+  let mut body = Bytes.new();
+  append_bytes(&mut body, &"Notification kind: ");
+  append_bytes(&mut body, &label);
+  append_bytes(&mut body, &" (count: ");
+  append_bytes(&mut body, &int_decimal(batch.count));
+  append_bytes(&mut body, &"). Open: ");
+  append_bytes(&mut body, &base_url);
+  append_bytes(&mut body, &"/notifications");
+  let body_str = body.to_string_utf8().unwrap_or("Open notifications");
+
+  let mut json = Bytes.new();
+  append_bytes(&mut json, &"{\"mail_id\":\"");
+  append_json_escaped(&mut json, &batch.idempotency_key);
+  append_bytes(&mut json, &"\",\"idempotency_key\":\"");
+  append_json_escaped(&mut json, &batch.idempotency_key);
+  append_bytes(&mut json, &"\",\"from\":\"");
+  append_json_escaped(&mut json, &from_address);
+  append_bytes(&mut json, &"\",\"to\":[\"");
+  append_json_escaped(&mut json, &batch.recipient_email);
+  append_bytes(&mut json, &"\"],\"subject\":\"");
+  append_json_escaped(&mut json, &subject_str);
+  append_bytes(&mut json, &"\",\"text_body\":\"");
+  append_json_escaped(&mut json, &body_str);
+  append_bytes(&mut json, &"\"}");
+  return json;
+}
+
+pub fn build_persisted_envelope(batch: &PersistedMailBatch, from_address: &String, base_url: &String) -> Bytes
+  intent "永続化済みの不変メールバッチから raven-mail の raven.send 向け JSON 封筒を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let tmp = MailBatch { outbox_ids: List.new(), idempotency_key: batch.idempotency_key.clone(), recipient: batch.recipient, recipient_email: batch.recipient_email.clone(), kind: batch.kind.clone(), count: batch.count, first_created_at: batch.first_created_at };
+  return build_raven_envelope(&tmp, &from_address, &base_url);
+}
+
+pub fn dispatch_outbox(service: &mut Service, queue: &mut QueueStore, from_address: &String, base_url: &String, window_seconds: Int, now: Int) -> Result<Int, DispatchError>
+  intent "未確定の送信待ちレコードを不変バッチとして永続化した後に herald-queue の raven.send へ投入し、投入済みとして記録する"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = seal_pending_outbox(&mut service, window_seconds, now).map_err(|e| DispatchError.Service(e))?;
+  let batches = pending_mail_batches(&mut service).map_err(|e| DispatchError.Service(e))?;
+  if batches.len() == 0 {
+    return Ok(0);
+  }
+  let mut dispatched = 0;
+  let mut i = 0;
+  while i < batches.len() {
+    match batches.get(i) {
+      Some(batch) => {
+        let payload = build_persisted_envelope(&batch, &from_address, &base_url);
+        let _ = enqueue_job(&mut queue, now, payload, 0, None).map_err(|e| DispatchError.Queue(e))?;
+        let _ = mark_batch_enqueued(&mut service, batch.batch_id, now).map_err(|e| DispatchError.Service(e))?;
+        dispatched = dispatched + 1;
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(dispatched);
+}
