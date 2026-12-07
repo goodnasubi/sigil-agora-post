@@ -1,0 +1,1522 @@
+module agora_http
+  targets server
+  trust none
+
+use agora_auth.Auth;
+use agora_auth.authenticate;
+use agora_observe.Observer;
+use agora_observe.observe_rate_limit;
+use agora_observe.observe_request;
+use agora_observe.observe_started;
+use agora_observe.observer;
+use agora_observe.run_observer;
+use agora_observe.short_sub;
+use agora_service.NotificationListView;
+use agora_service.Service;
+use agora_service.ServiceError;
+use agora_service.Timeline;
+use agora_service.attachment_byte_limit;
+use agora_service.attachment_is_public;
+use agora_service.block;
+use agora_service.blocks;
+use agora_service.create_post_with_attachments;
+use agora_service.create_reply;
+use agora_service.delete_own_post;
+use agora_service.follow;
+use agora_service.followers;
+use agora_service.following;
+use agora_service.get_post_public;
+use agora_service.hide;
+use agora_service.home_timeline;
+use agora_service.is_stopped;
+use agora_service.like;
+use agora_service.mark_read;
+use agora_service.mark_read_until;
+use agora_service.notifications;
+use agora_service.public_attachments;
+use agora_service.purge_attachments;
+use agora_service.register_sanitized_attachment;
+use agora_service.replies;
+use agora_service.subject_timeline;
+use agora_service.unblock;
+use agora_service.unfollow;
+use agora_service.unlike;
+use contract.Cursor;
+use contract.FollowListView;
+use contract.NotificationKind;
+use contract.PostView;
+use contract.cursor;
+use sigix.proxy.exchange;
+use sigix.respparse.parse_response;
+use sigix.text.decimal;
+use sigix.text.hex_value;
+use sigix.text.parse_dec;
+use sigix.text.sub;
+
+pub struct ServerConfig {
+  port: Int,
+  sanitizer_port: Int,
+  argus_port: Int,
+  expected_origin: String,
+}
+
+pub fn server_config(port: Int, sanitizer_port: Int, argus_port: Int, expected_origin: String) -> ServerConfig
+  intent "Buzz HTTP サーバーの配備設定を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return ServerConfig { port: port, sanitizer_port: sanitizer_port, argus_port: argus_port, expected_origin: expected_origin };
+}
+
+struct PostInput {
+  operation: String,
+  body: String,
+  parent_id: Int,
+  attachments: List<String>,
+}
+
+struct ReadNotifInput {
+  has_id: Bool,
+  notification_id: Int,
+  has_until: Bool,
+  until_ts: Int,
+}
+
+struct PageParams {
+  after: Option<Cursor>,
+  limit: Int,
+}
+
+struct Outcome {
+  response: HttpResponse,
+  route: String,
+  post_id: Int,
+  sub_short: String,
+  reason: String,
+}
+
+fn outcome(response: HttpResponse, route: String, post_id: Int, sub_short: String, reason: String) -> Outcome
+  intent "HTTP 応答と観測用の有限メタデータを組にする"
+  requires none
+  ensures none
+  effects none
+{
+  return Outcome { response: response, route: route, post_id: post_id, sub_short: sub_short, reason: reason };
+}
+
+fn plain_reply(status: Int, body: Bytes) -> HttpResponse
+  intent "資格情報や内部詳細を含めず no-store で応答を返す"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes());
+}
+
+fn json_reply(status: Int, body: Bytes, cache_control: &String) -> HttpResponse
+  intent "JSON 応答に Cache-Control と nosniff を付けて返す"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body).with_header(&"cache-control", &cache_control.as_bytes()).with_header(&"x-content-type-options", &"nosniff".as_bytes()).with_header(&"content-type", &"application/json".as_bytes());
+}
+
+fn error_reason(e: &ServiceError) -> String
+  intent "サービスのエラーを観測用の有限な分類文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ServiceError.InvalidInput => "invalid_input",
+    ServiceError.Unauthenticated => "unauthenticated",
+    ServiceError.Forbidden => "forbidden",
+    ServiceError.NotFound => "not_found",
+    ServiceError.Conflict => "conflict",
+    ServiceError.HandleTaken => "handle_taken",
+    ServiceError.ProfileExists => "profile_exists",
+    ServiceError.RateLimited(_) => "rate_limited",
+    ServiceError.EntropyUnavailable => "entropy_unavailable",
+    ServiceError.Db(_) => "db_error",
+    ServiceError.CommitUnknown => "commit_unknown",
+    ServiceError.Stopped => "stopped",
+  };
+}
+
+fn error_reply(e: &ServiceError) -> HttpResponse
+  intent "サービスのエラーを内部情報を含まない HTTP 応答へ写す（429 は Retry-After 付き）"
+  requires none
+  ensures none
+  effects none
+{
+  match e {
+    ServiceError.RateLimited(wait) => {
+      let mut retry = wait;
+      if retry < 1 {
+        retry = 1;
+      }
+      return plain_reply(429, Bytes.new()).with_header(&"retry-after", &decimal(retry));
+    }
+    _ => {}
+  }
+  let code = match e {
+    ServiceError.InvalidInput => 400,
+    ServiceError.Unauthenticated => 401,
+    ServiceError.Forbidden => 403,
+    ServiceError.NotFound => 404,
+    ServiceError.Conflict => 409,
+    ServiceError.HandleTaken => 409,
+    ServiceError.ProfileExists => 409,
+    _ => 503,
+  };
+  return plain_reply(code, Bytes.new());
+}
+
+fn service_error_outcome(obs: &Observer, e: &ServiceError, route: String, action: String, sub_short: String) -> Outcome
+  intent "サービスエラーを HTTP 応答と観測へ反映する（頻度制限超過は専用メトリクスも記録）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match e {
+    ServiceError.RateLimited(wait) => {
+      let mut retry = wait;
+      if retry < 1 {
+        retry = 1;
+      }
+      observe_rate_limit(&obs, route.clone(), action, sub_short.clone(), retry);
+    }
+    _ => {}
+  }
+  return outcome(error_reply(&e), route, 0, sub_short, error_reason(&e));
+}
+
+fn decode_hex_bytes(data: &Bytes, expected_bytes: Int) -> Option<Bytes>
+  intent "固定長の小文字または大文字 hex 列をバイト列へ復号する"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() != expected_bytes * 2 {
+    return None;
+  }
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < data.byte_len() {
+    let left = hex_value(data.get(i).unwrap_or(0));
+    let right = hex_value(data.get(i + 1).unwrap_or(0));
+    if left < 0 || right < 0 {
+      return None;
+    }
+    out.push(left * 16 + right);
+    i = i + 2;
+  }
+  return Some(out);
+}
+
+fn bearer(req: &HttpRequest) -> Option<Secret>
+  intent "Authorization の Bearer に入った 32 バイトのセッション秘密値を十六進から復号する"
+  requires none
+  ensures none
+  effects none
+{
+  let header = req.header(&"authorization").unwrap_or(Bytes.new());
+  if header.byte_len() != 71 || sub(&header, 0, 7) != "Bearer ".as_bytes() {
+    return None;
+  }
+  let hex_part = sub(&header, 7, 71);
+  return match decode_hex_bytes(&hex_part, 32) {
+    Some(token) => Some(Secret.from_bytes(token)),
+    None => None,
+  };
+}
+
+fn origin_allowed(req: &HttpRequest, expected_origin: &String) -> Bool
+  intent "状態を変える要求の Origin を設定値と完全一致で検査する（設定が空なら省略可）"
+  requires none
+  ensures none
+  effects none
+{
+  if expected_origin.is_empty() {
+    return true;
+  }
+  let actual = req.header(&"origin").unwrap_or(Bytes.new());
+  return actual == expected_origin.as_bytes();
+}
+
+fn is_json_content_type(req: &HttpRequest) -> Bool
+  intent "JSON の更新要求が application/json の Content-Type を持つか検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let ct = req.header(&"content-type").unwrap_or(Bytes.new());
+  if ct == "application/json".as_bytes() {
+    return true;
+  }
+  if ct.byte_len() > 16 && sub(&ct, 0, 17) == "application/json;".as_bytes() {
+    return true;
+  }
+  return false;
+}
+
+fn find_byte(data: &Bytes, needle: Int, start: Int) -> Int
+  intent "指定バイトの最初の出現位置を返す（無ければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = start;
+  while i < data.byte_len() {
+    if data.get(i).unwrap_or(-1) == needle {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn parse_page_params(query: &Bytes) -> Option<PageParams>
+  intent "クエリ文字列から cursor_ts・cursor_id・limit を解析する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut has_ts = false;
+  let mut has_id = false;
+  let mut ts = 0;
+  let mut cid = 0;
+  let mut limit = 20;
+  let mut pos = 0;
+  while pos < query.byte_len() {
+    let mut end = find_byte(&query, 38, pos);
+    if end < 0 {
+      end = query.byte_len();
+    }
+    let part = sub(&query, pos, end);
+    if part.byte_len() > 0 {
+      let eq = find_byte(&part, 61, 0);
+      if eq <= 0 {
+        return None;
+      }
+      let key = sub(&part, 0, eq);
+      let val = sub(&part, eq + 1, part.byte_len());
+      let parsed = parse_dec(&val)?;
+      if key == "cursor_ts".as_bytes() {
+        ts = parsed;
+        has_ts = true;
+      } else if key == "cursor_id".as_bytes() {
+        cid = parsed;
+        has_id = true;
+      } else if key == "limit".as_bytes() {
+        if parsed <= 0 {
+          return None;
+        }
+        limit = parsed;
+      }
+    }
+    pos = end + 1;
+  }
+  if has_ts != has_id {
+    return None;
+  }
+  let mut after = None;
+  if has_ts {
+    after = Some(cursor(ts, cid));
+  }
+  return Some(PageParams { after: after, limit: limit });
+}
+
+fn decode_post(req: &HttpRequest) -> Option<PostInput>
+  intent "投稿・返信要求から操作 ID・本文・親投稿 ID・添付 ID 配列を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  if req.body_len() > 8192 {
+    return None;
+  }
+  let doc = json.parse(&req.body()).ok()?;
+  let nodes = doc.nodes();
+  let fields = match nodes.get(doc.root()) {
+    Some(JsonNode.Object(f)) => Some(f.clone()),
+    _ => None,
+  }?;
+  let mut operation = "";
+  let mut body = "";
+  let mut has_body = false;
+  let mut parent_id = 0;
+  let mut attachments = List.new();
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(field) => {
+        let key = field.name();
+        match nodes.get(field.index()) {
+          Some(JsonNode.Str(value)) => {
+            if key == "operation_id" {
+              operation = value.clone();
+            } else if key == "body" {
+              body = value.clone();
+              has_body = true;
+            } else {
+              return None;
+            }
+          }
+          Some(JsonNode.Int(value)) => {
+            if key == "parent_id" {
+              if value < 0 {
+                return None;
+              }
+              parent_id = value;
+            } else {
+              return None;
+            }
+          }
+          Some(JsonNode.Array(values)) => {
+            if key != "attachments" || values.len() > 4 {
+              return None;
+            }
+            let mut j = 0;
+            while j < values.len() {
+              match nodes.get(values.get(j).map(|x| x + 0).unwrap_or(-1)) {
+                Some(JsonNode.Str(name)) => {
+                  attachments.push(name.clone());
+                }
+                _ => {
+                  return None;
+                }
+              }
+              j = j + 1;
+            }
+          }
+          _ => {
+            return None;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if operation.is_empty() || operation.byte_len() > 128 || !has_body {
+    return None;
+  }
+  if parent_id > 0 && attachments.len() > 0 {
+    return None;
+  }
+  return Some(PostInput { operation: operation, body: body, parent_id: parent_id, attachments: attachments });
+}
+
+fn decode_read_notif(req: &HttpRequest) -> Option<ReadNotifInput>
+  intent "通知既読要求の JSON（notification_id または until_ts）を解析する"
+  requires none
+  ensures none
+  effects none
+{
+  if req.body_len() > 1024 {
+    return None;
+  }
+  let doc = json.parse(&req.body()).ok()?;
+  let nodes = doc.nodes();
+  let fields = match nodes.get(doc.root()) {
+    Some(JsonNode.Object(f)) => Some(f.clone()),
+    _ => None,
+  }?;
+  let mut has_id = false;
+  let mut nid = 0;
+  let mut has_until = false;
+  let mut until_ts = 0;
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(field) => {
+        let key = field.name();
+        match nodes.get(field.index()) {
+          Some(JsonNode.Int(value)) => {
+            if key == "notification_id" {
+              if value <= 0 {
+                return None;
+              }
+              nid = value;
+              has_id = true;
+            } else if key == "until_ts" {
+              if value < 0 {
+                return None;
+              }
+              until_ts = value;
+              has_until = true;
+            } else {
+              return None;
+            }
+          }
+          _ => {
+            return None;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if has_id == has_until {
+    return None;
+  }
+  return Some(ReadNotifInput { has_id: has_id, notification_id: nid, has_until: has_until, until_ts: until_ts });
+}
+
+fn decode_hide_reason(req: &HttpRequest) -> Option<String>
+  intent "返信非表示要求の JSON から理由を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  if req.body_len() > 1024 {
+    return None;
+  }
+  let doc = json.parse(&req.body()).ok()?;
+  let nodes = doc.nodes();
+  let fields = match nodes.get(doc.root()) {
+    Some(JsonNode.Object(f)) => Some(f.clone()),
+    _ => None,
+  }?;
+  let mut reason = "";
+  let mut has_reason = false;
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(field) => {
+        if field.name() != "reason" {
+          return None;
+        }
+        match nodes.get(field.index()) {
+          Some(JsonNode.Str(value)) => {
+            reason = value.clone();
+            has_reason = true;
+          }
+          _ => {
+            return None;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if !has_reason || reason.is_empty() || reason.byte_len() > 256 {
+    return None;
+  }
+  return Some(reason);
+}
+
+fn id_json_reply(status: Int, id: Int) -> HttpResponse
+  intent "作成された投稿 ID を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut fields = List.new();
+  fields.push(JsonField.new("id", nodes.len()));
+  nodes.push(JsonNode.Int(id));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(status, data, &"private, no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn attachment_json_reply(name: &String) -> HttpResponse
+  intent "登録された添付 ID を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut fields = List.new();
+  fields.push(JsonField.new("id", nodes.len()));
+  nodes.push(JsonNode.Str(name.clone()));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(201, data, &"private, no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn push_post_node(nodes: &mut List<JsonNode>, view: &PostView, names: &List<String>) -> Int
+  intent "PostView と添付 ID 一覧を JSON ノードとして追加する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut entries = List.new();
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(name) => {
+        entries.push(nodes.len());
+        nodes.push(JsonNode.Str(name.clone()));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("id", nodes.len()));
+  nodes.push(JsonNode.Int(view.id));
+  fields.push(JsonField.new("author", nodes.len()));
+  nodes.push(JsonNode.Int(view.author));
+  fields.push(JsonField.new("body", nodes.len()));
+  nodes.push(JsonNode.Str(view.body.clone()));
+  fields.push(JsonField.new("is_tombstone", nodes.len()));
+  nodes.push(JsonNode.Bool(view.is_tombstone));
+  fields.push(JsonField.new("created_at", nodes.len()));
+  nodes.push(JsonNode.Int(view.created_at));
+  fields.push(JsonField.new("parent_id", nodes.len()));
+  nodes.push(JsonNode.Int(view.parent_id));
+  fields.push(JsonField.new("root_id", nodes.len()));
+  nodes.push(JsonNode.Int(view.root_id));
+  fields.push(JsonField.new("attachment_count", nodes.len()));
+  nodes.push(JsonNode.Int(view.attachment_count));
+  fields.push(JsonField.new("like_count", nodes.len()));
+  nodes.push(JsonNode.Int(view.like_count));
+  fields.push(JsonField.new("attachments", nodes.len()));
+  nodes.push(JsonNode.Array(entries));
+  let obj = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return obj;
+}
+
+fn post_detail_json(view: &PostView, names: &List<String>) -> HttpResponse
+  intent "投稿詳細を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let root = push_post_node(&mut nodes, &view, &names);
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &"no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn timeline_json(tl: &Timeline) -> HttpResponse
+  intent "タイムライン・返信一覧を JSON と private, no-store で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut item_indices = List.new();
+  let empty = List.new();
+  let mut i = 0;
+  while i < tl.page.items.len() {
+    match tl.page.items.get(i) {
+      Some(view) => {
+        item_indices.push(push_post_node(&mut nodes, &view, &empty));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("items", nodes.len()));
+  nodes.push(JsonNode.Array(item_indices));
+  match tl.page.next_cursor {
+    Some(cur) => {
+      let mut cfields = List.new();
+      cfields.push(JsonField.new("created_at", nodes.len()));
+      nodes.push(JsonNode.Int(cur.created_at));
+      cfields.push(JsonField.new("post_id", nodes.len()));
+      nodes.push(JsonNode.Int(cur.post_id));
+      fields.push(JsonField.new("next_cursor", nodes.len()));
+      nodes.push(JsonNode.Object(cfields));
+    }
+    None => {
+      fields.push(JsonField.new("next_cursor", nodes.len()));
+      nodes.push(JsonNode.Null);
+    }
+  }
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &tl.cache_control),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn follow_list_json(view: &FollowListView) -> HttpResponse
+  intent "本人専用のフォロー一覧を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut subs = List.new();
+  let mut i = 0;
+  while i < view.subjects.len() {
+    match view.subjects.get(i) {
+      Some(s) => {
+        subs.push(nodes.len());
+        nodes.push(JsonNode.Int(s));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("owner", nodes.len()));
+  nodes.push(JsonNode.Int(view.owner));
+  fields.push(JsonField.new("count", nodes.len()));
+  nodes.push(JsonNode.Int(view.count));
+  fields.push(JsonField.new("subjects", nodes.len()));
+  nodes.push(JsonNode.Array(subs));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &"private, no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn blocks_json(list: &List<Int>) -> HttpResponse
+  intent "本人専用のブロック一覧を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut subs = List.new();
+  let mut i = 0;
+  while i < list.len() {
+    match list.get(i) {
+      Some(s) => {
+        subs.push(nodes.len());
+        nodes.push(JsonNode.Int(s));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("subjects", nodes.len()));
+  nodes.push(JsonNode.Array(subs));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &"private, no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn kind_name(kind: &NotificationKind) -> String
+  intent "通知の種類を有限な文字列へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match kind {
+    NotificationKind.Followed => "followed",
+    NotificationKind.Liked => "liked",
+    NotificationKind.Replied => "replied",
+  };
+}
+
+fn notifications_json(view: &NotificationListView) -> HttpResponse
+  intent "通知一覧と未読数を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut items = List.new();
+  let mut i = 0;
+  while i < view.items.len() {
+    match view.items.get(i) {
+      Some(n) => {
+        let mut nf = List.new();
+        nf.push(JsonField.new("id", nodes.len()));
+        nodes.push(JsonNode.Int(n.id));
+        nf.push(JsonField.new("kind", nodes.len()));
+        nodes.push(JsonNode.Str(kind_name(&n.kind)));
+        nf.push(JsonField.new("actor", nodes.len()));
+        nodes.push(JsonNode.Int(n.actor));
+        nf.push(JsonField.new("target_post_id", nodes.len()));
+        nodes.push(JsonNode.Int(n.target_post_id));
+        nf.push(JsonField.new("created_at", nodes.len()));
+        nodes.push(JsonNode.Int(n.created_at));
+        nf.push(JsonField.new("read", nodes.len()));
+        nodes.push(JsonNode.Bool(n.read));
+        items.push(nodes.len());
+        nodes.push(JsonNode.Object(nf));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("unread_count", nodes.len()));
+  nodes.push(JsonNode.Int(view.unread_count));
+  fields.push(JsonField.new("items", nodes.len()));
+  nodes.push(JsonNode.Array(items));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &view.cache_control),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn read_notif_json(updated: Int) -> HttpResponse
+  intent "既読更新の件数を JSON で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut fields = List.new();
+  fields.push(JsonField.new("ok", nodes.len()));
+  nodes.push(JsonNode.Bool(true));
+  fields.push(JsonField.new("updated", nodes.len()));
+  nodes.push(JsonNode.Int(updated));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => json_reply(200, data, &"private, no-store"),
+    Err(_) => plain_reply(503, Bytes.new()),
+  };
+}
+
+fn authenticate_request(auth: &Lock<Auth>, req: &HttpRequest, now: Int) -> Result<Option<Bytes>, Int>
+  intent "Authorization ヘッダーがあればセッションを検証し、不正なら 401、無ければ None を返す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let header = req.header(&"authorization");
+  if header.is_none() {
+    return Ok(None);
+  }
+  match bearer(&req) {
+    None => {
+      return Err(401);
+    }
+    Some(token) => {
+      match auth.acquire() {
+        Ok(guard) => {
+          let mut locked = guard;
+          let sessions = locked.get_mut();
+          return match authenticate(&mut sessions, &token, now) {
+            Some(subject) => Ok(Some(subject)),
+            None => Err(401),
+          };
+        }
+        Err(_) => {
+          return Err(503);
+        }
+      }
+    }
+  }
+}
+
+fn require_auth(auth: &Lock<Auth>, req: &HttpRequest, now: Int) -> Result<Bytes, Int>
+  intent "認証済み主体を必須とし、未認証・失効は 401 を返す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  return match authenticate_request(&auth, &req, now) {
+    Ok(Some(sub_id)) => Ok(sub_id),
+    Ok(None) => Err(401),
+    Err(code) => Err(code),
+  };
+}
+
+fn upload_attachment(service: &Lock<Service>, req: &HttpRequest, actor: &Bytes, sanitizer_port: Int, now: Int) -> Outcome
+  intent "画像を専用処理で再符号化し、成功した画像だけを登録する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let sshort = short_sub(&actor);
+  let size = req.body_len();
+  if size > attachment_byte_limit() {
+    return outcome(plain_reply(413, Bytes.new()), "attachments_upload", 0, sshort, "payload_too_large");
+  }
+  let media = req.header(&"content-type").unwrap_or(Bytes.new());
+  if media != "image/jpeg".as_bytes() && media != "image/png".as_bytes() && media != "image/webp".as_bytes() {
+    return outcome(plain_reply(415, Bytes.new()), "attachments_upload", 0, sshort, "unsupported_media");
+  }
+  let mut wire = "POST /sanitize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: ".as_bytes();
+  wire.extend(&media);
+  wire.extend(&"\r\nContent-Length: ".as_bytes());
+  wire.extend(&decimal(size));
+  wire.extend(&"\r\n\r\n".as_bytes());
+  wire.extend(&req.body());
+  let max_output = attachment_byte_limit() + 1;
+  let answer = exchange("127.0.0.1", sanitizer_port, wire, false, max_output, 500, 5000);
+  let mut image = Bytes.new();
+  match parse_response(&answer, false, max_output) {
+    Some(upstream) => {
+      if upstream.status != 200 {
+        return outcome(plain_reply(400, Bytes.new()), "attachments_upload", 0, sshort, "sanitizer_rejected");
+      }
+      image = upstream.body.clone();
+    }
+    None => {
+      return outcome(plain_reply(503, Bytes.new()), "attachments_upload", 0, sshort, "sanitizer_unavailable");
+    }
+  }
+  let extension = match image.get(0).unwrap_or(0) {
+    74 => ".jpg",
+    80 => ".png",
+    87 => ".webp",
+    _ => "",
+  };
+  if extension.is_empty() {
+    return outcome(plain_reply(503, Bytes.new()), "attachments_upload", 0, sshort, "sanitizer_bad_prefix");
+  }
+  match service.acquire() {
+    Ok(guard) => {
+      let mut locked = guard;
+      let store = locked.get_mut();
+      return match register_sanitized_attachment(&mut store, &actor, &extension, &sub(&image, 1, image.byte_len()), now) {
+        Ok(name) => outcome(attachment_json_reply(&name), "attachments_upload", 0, sshort, ""),
+        Err(e) => outcome(error_reply(&e), "attachments_upload", 0, sshort, error_reason(&e)),
+      };
+    }
+    Err(_) => {
+      return outcome(plain_reply(503, Bytes.new()), "attachments_upload", 0, sshort, "lock_failed");
+    }
+  }
+}
+
+fn handle_create_post(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, req: &HttpRequest, now: Int) -> Outcome
+  intent "POST /api/posts（投稿または返信の作成）を処理する"
+  requires none
+  ensures none
+  effects fs, random, task.share, task.suspend
+{
+  if !is_json_content_type(&req) {
+    return outcome(plain_reply(415, Bytes.new()), "posts_create", 0, "", "unsupported_media");
+  }
+  match require_auth(&auth, &req, now) {
+    Err(code) => {
+      return outcome(plain_reply(code, Bytes.new()), "posts_create", 0, "", "auth_failed");
+    }
+    Ok(actor) => {
+      let sshort = short_sub(&actor);
+      match decode_post(&req) {
+        None => {
+          return outcome(plain_reply(400, Bytes.new()), "posts_create", 0, sshort, "invalid_json");
+        }
+        Some(input) => {
+          match service.acquire() {
+            Ok(guard) => {
+              let mut locked = guard;
+              let store = locked.get_mut();
+              if input.parent_id > 0 {
+                return match create_reply(&mut store, &actor, &input.operation, input.parent_id, &input.body, now) {
+                  Ok(id) => outcome(id_json_reply(201, id), "replies_create", id, sshort, ""),
+                  Err(e) => service_error_outcome(&obs, &e, "replies_create", "reply", sshort),
+                };
+              }
+              return match create_post_with_attachments(&mut store, &actor, &input.operation, &input.body, &input.attachments, now) {
+                Ok(id) => outcome(id_json_reply(201, id), "posts_create", id, sshort, ""),
+                Err(e) => service_error_outcome(&obs, &e, "posts_create", "post", sshort),
+              };
+            }
+            Err(_) => {
+              return outcome(plain_reply(503, Bytes.new()), "posts_create", 0, sshort, "lock_failed");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn handle_post_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, req: &HttpRequest, method: &String, rest: &Bytes, query: &Bytes, now: Int) -> Outcome
+  intent "/api/posts/{id} およびその下位経路を処理する"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let slash = find_byte(&rest, 47, 0);
+  if slash < 0 {
+    let post_id = parse_dec(&rest).unwrap_or(0);
+    if post_id <= 0 {
+      return outcome(plain_reply(400, Bytes.new()), "posts_item", 0, "", "invalid_id");
+    }
+    if method == "GET" {
+      match service.acquire() {
+        Ok(guard) => {
+          let mut locked = guard;
+          let store = locked.get_mut();
+          return match get_post_public(&store, post_id) {
+            Ok(post) => match public_attachments(&mut store, post_id) {
+              Ok(names) => outcome(post_detail_json(&post, &names), "posts_get", post_id, "", ""),
+              Err(e) => outcome(error_reply(&e), "posts_get", post_id, "", error_reason(&e)),
+            },
+            Err(e) => outcome(error_reply(&e), "posts_get", post_id, "", error_reason(&e)),
+          };
+        }
+        Err(_) => {
+          return outcome(plain_reply(503, Bytes.new()), "posts_get", post_id, "", "lock_failed");
+        }
+      }
+    }
+    if method == "DELETE" {
+      match require_auth(&auth, &req, now) {
+        Err(code) => {
+          return outcome(plain_reply(code, Bytes.new()), "posts_delete", post_id, "", "auth_failed");
+        }
+        Ok(actor) => {
+          let sshort = short_sub(&actor);
+          match service.acquire() {
+            Ok(guard) => {
+              let mut locked = guard;
+              let store = locked.get_mut();
+              return match delete_own_post(&mut store, &actor, post_id, now) {
+                Ok(_) => outcome(plain_reply(204, Bytes.new()), "posts_delete", post_id, sshort, ""),
+                Err(e) => outcome(error_reply(&e), "posts_delete", post_id, sshort, error_reason(&e)),
+              };
+            }
+            Err(_) => {
+              return outcome(plain_reply(503, Bytes.new()), "posts_delete", post_id, sshort, "lock_failed");
+            }
+          }
+        }
+      }
+    }
+    return outcome(plain_reply(405, Bytes.new()), "posts_item", post_id, "", "method_not_allowed");
+  }
+
+  let post_id = parse_dec(&sub(&rest, 0, slash)).unwrap_or(0);
+  let tail = sub(&rest, slash + 1, rest.byte_len());
+  if post_id <= 0 {
+    return outcome(plain_reply(400, Bytes.new()), "posts_sub", 0, "", "invalid_id");
+  }
+  if tail == "replies".as_bytes() && method == "GET" {
+    match parse_page_params(&query) {
+      None => {
+        return outcome(plain_reply(400, Bytes.new()), "posts_replies", post_id, "", "invalid_query");
+      }
+      Some(params) => {
+        match authenticate_request(&auth, &req, now) {
+          Err(code) => {
+            return outcome(plain_reply(code, Bytes.new()), "posts_replies", post_id, "", "auth_failed");
+          }
+          Ok(viewer) => {
+            let sshort = match &viewer {
+              Some(v) => short_sub(&v),
+              None => "",
+            };
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                return match replies(&mut store, &viewer, post_id, params.after, params.limit) {
+                  Ok(tl) => outcome(timeline_json(&tl), "posts_replies", post_id, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "posts_replies", post_id, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "posts_replies", post_id, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if tail == "like".as_bytes() && (method == "PUT" || method == "DELETE") {
+    match require_auth(&auth, &req, now) {
+      Err(code) => {
+        return outcome(plain_reply(code, Bytes.new()), "posts_like", post_id, "", "auth_failed");
+      }
+      Ok(actor) => {
+        let sshort = short_sub(&actor);
+        match service.acquire() {
+          Ok(guard) => {
+            let mut locked = guard;
+            let store = locked.get_mut();
+            if method == "PUT" {
+              return match like(&mut store, &actor, post_id, now) {
+                Ok(_) => outcome(plain_reply(204, Bytes.new()), "posts_like", post_id, sshort, ""),
+                Err(e) => service_error_outcome(&obs, &e, "posts_like", "like", sshort),
+              };
+            }
+            return match unlike(&mut store, &actor, post_id, now) {
+              Ok(_) => outcome(plain_reply(204, Bytes.new()), "posts_unlike", post_id, sshort, ""),
+              Err(e) => outcome(error_reply(&e), "posts_unlike", post_id, sshort, error_reason(&e)),
+            };
+          }
+          Err(_) => {
+            return outcome(plain_reply(503, Bytes.new()), "posts_like", post_id, sshort, "lock_failed");
+          }
+        }
+      }
+    }
+  }
+  if tail == "hide".as_bytes() && method == "POST" {
+    if !is_json_content_type(&req) {
+      return outcome(plain_reply(415, Bytes.new()), "replies_hide", post_id, "", "unsupported_media");
+    }
+    match require_auth(&auth, &req, now) {
+      Err(code) => {
+        return outcome(plain_reply(code, Bytes.new()), "replies_hide", post_id, "", "auth_failed");
+      }
+      Ok(actor) => {
+        let sshort = short_sub(&actor);
+        match decode_hide_reason(&req) {
+          None => {
+            return outcome(plain_reply(400, Bytes.new()), "replies_hide", post_id, sshort, "invalid_json");
+          }
+          Some(reason) => {
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                return match hide(&mut store, &actor, post_id, reason, now) {
+                  Ok(_) => outcome(plain_reply(204, Bytes.new()), "replies_hide", post_id, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "replies_hide", post_id, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "replies_hide", post_id, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return outcome(plain_reply(404, Bytes.new()), "not_found", 0, "", "not_found");
+}
+
+fn handle_users_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, req: &HttpRequest, method: &String, rest: &Bytes, query: &Bytes, now: Int) -> Outcome
+  intent "/api/users/{sub_hex}/... のフォロー・ブロック・主体別タイムラインを処理する"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  let slash = find_byte(&rest, 47, 0);
+  if slash <= 0 {
+    return outcome(plain_reply(404, Bytes.new()), "not_found", 0, "", "not_found");
+  }
+  match decode_hex_bytes(&sub(&rest, 0, slash), 16) {
+    None => {
+      return outcome(plain_reply(400, Bytes.new()), "users_action", 0, "", "invalid_subject");
+    }
+    Some(target_sub) => {
+      let tail = sub(&rest, slash + 1, rest.byte_len());
+      if tail == "follow".as_bytes() && (method == "PUT" || method == "DELETE") {
+        match require_auth(&auth, &req, now) {
+          Err(code) => {
+            return outcome(plain_reply(code, Bytes.new()), "users_follow", 0, "", "auth_failed");
+          }
+          Ok(actor) => {
+            let sshort = short_sub(&actor);
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                if method == "PUT" {
+                  return match follow(&mut store, &actor, &target_sub, now) {
+                    Ok(_) => outcome(plain_reply(204, Bytes.new()), "users_follow", 0, sshort, ""),
+                    Err(e) => service_error_outcome(&obs, &e, "users_follow", "follow", sshort),
+                  };
+                }
+                return match unfollow(&mut store, &actor, &target_sub) {
+                  Ok(_) => outcome(plain_reply(204, Bytes.new()), "users_unfollow", 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "users_unfollow", 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "users_follow", 0, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+
+      if (tail == "following".as_bytes() || tail == "followers".as_bytes()) && method == "GET" {
+        let mut route_name = "users_followers";
+        if tail == "following".as_bytes() {
+          route_name = "users_following";
+        }
+        match require_auth(&auth, &req, now) {
+          Err(code) => {
+            return outcome(plain_reply(code, Bytes.new()), route_name, 0, "", "auth_failed");
+          }
+          Ok(actor) => {
+            let sshort = short_sub(&actor);
+            if actor != target_sub {
+              return outcome(plain_reply(403, Bytes.new()), route_name, 0, sshort, "owner_only");
+            }
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                if tail == "following".as_bytes() {
+                  return match following(&mut store, &actor) {
+                    Ok(view) => outcome(follow_list_json(&view), route_name, 0, sshort, ""),
+                    Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
+                  };
+                }
+                return match followers(&mut store, &actor) {
+                  Ok(view) => outcome(follow_list_json(&view), route_name, 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), route_name, 0, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+
+      if tail == "block".as_bytes() && (method == "PUT" || method == "DELETE") {
+        match require_auth(&auth, &req, now) {
+          Err(code) => {
+            return outcome(plain_reply(code, Bytes.new()), "users_block", 0, "", "auth_failed");
+          }
+          Ok(actor) => {
+            let sshort = short_sub(&actor);
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                if method == "PUT" {
+                  return match block(&mut store, &actor, &target_sub, now) {
+                    Ok(_) => outcome(plain_reply(204, Bytes.new()), "users_block", 0, sshort, ""),
+                    Err(e) => outcome(error_reply(&e), "users_block", 0, sshort, error_reason(&e)),
+                  };
+                }
+                return match unblock(&mut store, &actor, &target_sub) {
+                  Ok(_) => outcome(plain_reply(204, Bytes.new()), "users_unblock", 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "users_unblock", 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "users_block", 0, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+
+      if tail == "posts".as_bytes() && method == "GET" {
+        match parse_page_params(&query) {
+          None => {
+            return outcome(plain_reply(400, Bytes.new()), "timeline_user", 0, "", "invalid_query");
+          }
+          Some(params) => {
+            match authenticate_request(&auth, &req, now) {
+              Err(code) => {
+                return outcome(plain_reply(code, Bytes.new()), "timeline_user", 0, "", "auth_failed");
+              }
+              Ok(viewer) => {
+                let sshort = match &viewer {
+                  Some(v) => short_sub(&v),
+                  None => "",
+                };
+                match service.acquire() {
+                  Ok(guard) => {
+                    let mut locked = guard;
+                    let store = locked.get_mut();
+                    return match subject_timeline(&mut store, &viewer, &target_sub, params.after, params.limit) {
+                      Ok(tl) => outcome(timeline_json(&tl), "timeline_user", 0, sshort, ""),
+                      Err(e) => outcome(error_reply(&e), "timeline_user", 0, sshort, error_reason(&e)),
+                    };
+                  }
+                  Err(_) => {
+                    return outcome(plain_reply(503, Bytes.new()), "timeline_user", 0, sshort, "lock_failed");
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return outcome(plain_reply(404, Bytes.new()), "not_found", 0, "", "not_found");
+    }
+  }
+}
+
+fn dispatch(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, cfg: &ServerConfig, req: &HttpRequest) -> Outcome
+  intent "ADR 0082 決定 9 の全 HTTP API・添付画像・静的認可・死活応答を振り分ける"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let method = req.method();
+  let path = req.path();
+  let query = req.query();
+
+  if method == "GET" && (path == "/healthz".as_bytes() || path == "/api/health".as_bytes()) {
+    match service.acquire() {
+      Ok(guard) => {
+        let locked = guard;
+        let store = locked.get();
+        if is_stopped(&store) {
+          return outcome(plain_reply(503, "stopped\n".as_bytes()), "healthz", 0, "", "stopped");
+        }
+        return outcome(plain_reply(200, "ok\n".as_bytes()), "healthz", 0, "", "");
+      }
+      Err(_) => {
+        return outcome(plain_reply(503, Bytes.new()), "healthz", 0, "", "lock_failed");
+      }
+    }
+  }
+
+  if method == "POST" && path == "/static-auth".as_bytes() {
+    match service.acquire() {
+      Ok(guard) => {
+        let mut locked = guard;
+        let store = locked.get_mut();
+        if attachment_is_public(&mut store, &req.body()) {
+          return outcome(plain_reply(200, "1".as_bytes()), "static_auth", 0, "", "");
+        }
+      }
+      Err(_) => {}
+    }
+    return outcome(plain_reply(404, Bytes.new()), "static_auth", 0, "", "not_public");
+  }
+
+  let is_mutation = method == "POST" || method == "PUT" || method == "DELETE";
+  if is_mutation && !origin_allowed(&req, &cfg.expected_origin) {
+    return outcome(plain_reply(403, Bytes.new()), "csrf_reject", 0, "", "origin_mismatch");
+  }
+
+  let now = clock.unix_seconds().unwrap_or(-1);
+  if now < 0 {
+    return outcome(plain_reply(503, Bytes.new()), "clock_error", 0, "", "clock_unavailable");
+  }
+
+  if method == "POST" && path == "/api/attachments".as_bytes() {
+    return match require_auth(&auth, &req, now) {
+      Ok(actor) => upload_attachment(&service, &req, &actor, cfg.sanitizer_port, now),
+      Err(code) => outcome(plain_reply(code, Bytes.new()), "attachments_upload", 0, "", "auth_failed"),
+    };
+  }
+
+  if method == "POST" && path == "/api/posts".as_bytes() {
+    return handle_create_post(&service, &auth, &obs, &req, now);
+  }
+
+  if path.byte_len() > 11 && sub(&path, 0, 11) == "/api/posts/".as_bytes() {
+    return handle_post_sub(&service, &auth, &obs, &req, &method, &sub(&path, 11, path.byte_len()), &query, now);
+  }
+
+  if method == "GET" && path == "/api/timeline/home".as_bytes() {
+    match parse_page_params(&query) {
+      None => {
+        return outcome(plain_reply(400, Bytes.new()), "timeline_home", 0, "", "invalid_query");
+      }
+      Some(params) => {
+        match require_auth(&auth, &req, now) {
+          Err(code) => {
+            return outcome(plain_reply(code, Bytes.new()), "timeline_home", 0, "", "auth_failed");
+          }
+          Ok(actor) => {
+            let sshort = short_sub(&actor);
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                return match home_timeline(&mut store, &actor, now, params.after, params.limit) {
+                  Ok(tl) => outcome(timeline_json(&tl), "timeline_home", 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "timeline_home", 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "timeline_home", 0, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if method == "GET" && path == "/api/blocks".as_bytes() {
+    match require_auth(&auth, &req, now) {
+      Err(code) => {
+        return outcome(plain_reply(code, Bytes.new()), "blocks_list", 0, "", "auth_failed");
+      }
+      Ok(actor) => {
+        let sshort = short_sub(&actor);
+        match service.acquire() {
+          Ok(guard) => {
+            let mut locked = guard;
+            let store = locked.get_mut();
+            return match blocks(&mut store, &actor) {
+              Ok(list) => outcome(blocks_json(&list), "blocks_list", 0, sshort, ""),
+              Err(e) => outcome(error_reply(&e), "blocks_list", 0, sshort, error_reason(&e)),
+            };
+          }
+          Err(_) => {
+            return outcome(plain_reply(503, Bytes.new()), "blocks_list", 0, sshort, "lock_failed");
+          }
+        }
+      }
+    }
+  }
+
+  if method == "GET" && path == "/api/notifications".as_bytes() {
+    match require_auth(&auth, &req, now) {
+      Err(code) => {
+        return outcome(plain_reply(code, Bytes.new()), "notifications_list", 0, "", "auth_failed");
+      }
+      Ok(actor) => {
+        let sshort = short_sub(&actor);
+        match service.acquire() {
+          Ok(guard) => {
+            let mut locked = guard;
+            let store = locked.get_mut();
+            return match notifications(&mut store, &actor, now) {
+              Ok(view) => outcome(notifications_json(&view), "notifications_list", 0, sshort, ""),
+              Err(e) => outcome(error_reply(&e), "notifications_list", 0, sshort, error_reason(&e)),
+            };
+          }
+          Err(_) => {
+            return outcome(plain_reply(503, Bytes.new()), "notifications_list", 0, sshort, "lock_failed");
+          }
+        }
+      }
+    }
+  }
+
+  if method == "POST" && path == "/api/notifications/read".as_bytes() {
+    if !is_json_content_type(&req) {
+      return outcome(plain_reply(415, Bytes.new()), "notifications_read", 0, "", "unsupported_media");
+    }
+    match require_auth(&auth, &req, now) {
+      Err(code) => {
+        return outcome(plain_reply(code, Bytes.new()), "notifications_read", 0, "", "auth_failed");
+      }
+      Ok(actor) => {
+        let sshort = short_sub(&actor);
+        match decode_read_notif(&req) {
+          None => {
+            return outcome(plain_reply(400, Bytes.new()), "notifications_read", 0, sshort, "invalid_json");
+          }
+          Some(input) => {
+            match service.acquire() {
+              Ok(guard) => {
+                let mut locked = guard;
+                let store = locked.get_mut();
+                if input.has_id {
+                  return match mark_read(&mut store, &actor, input.notification_id) {
+                    Ok(_) => outcome(read_notif_json(1), "notifications_read", 0, sshort, ""),
+                    Err(e) => outcome(error_reply(&e), "notifications_read", 0, sshort, error_reason(&e)),
+                  };
+                }
+                return match mark_read_until(&mut store, &actor, input.until_ts) {
+                  Ok(count) => outcome(read_notif_json(count), "notifications_read", 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "notifications_read", 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(_) => {
+                return outcome(plain_reply(503, Bytes.new()), "notifications_read", 0, sshort, "lock_failed");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if path.byte_len() > 11 && sub(&path, 0, 11) == "/api/users/".as_bytes() {
+    return handle_users_sub(&service, &auth, &obs, &req, &method, &sub(&path, 11, path.byte_len()), &query, now);
+  }
+
+  return outcome(plain_reply(404, Bytes.new()), "not_found", 0, "", "not_found");
+}
+
+pub fn handle_request(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, cfg: &ServerConfig, req: &HttpRequest) -> HttpResponse
+  intent "要求を処理して応答を返し、所要時間と結果を Argus 観測キューへ積む"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let start = clock.monotonic_nanos().unwrap_or(0);
+  let res = dispatch(&service, &auth, &obs, &cfg, &req);
+  let finish = clock.monotonic_nanos().unwrap_or(start);
+  let mut elapsed = finish - start;
+  if elapsed < 0 {
+    elapsed = 0;
+  }
+  observe_request(&obs, res.route, res.response.status(), elapsed, res.post_id, res.sub_short, res.reason);
+  return res.response;
+}
+
+pub fn serve_agora(service: Service, auth: Auth, cfg: ServerConfig) -> Int
+  intent "ループバック上で全 API・静的認可・死活応答・添付回収・Argus 観測を常駐実行する"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  let limits = http.default_limits();
+  match net.listen(&"127.0.0.1", cfg.port, limits.backlog()) {
+    Ok(listener) => {
+      let shared = Lock.new(service);
+      let users = Lock.new(auth);
+      let obs = SyncShared.new(observer(cfg.argus_port, 256));
+      let shared_cfg = SyncShared.new(cfg);
+      return task.roots(limits.conns() + 2, |group| {
+        let collector = group.reserve();
+        collector.start(shared.clone(), |service_lock| {
+          while true {
+            task.sleep(60000);
+            let now = clock.unix_seconds().unwrap_or(-1);
+            if now >= 0 {
+              match service_lock.acquire() {
+                Ok(guard) => {
+                  let mut locked = guard;
+                  let store = locked.get_mut();
+                  let _ = purge_attachments(&mut store, now);
+                }
+                Err(_) => {}
+              }
+            }
+          }
+        }, |service_lock| {});
+        let telemetry = group.reserve();
+        telemetry.start(obs.clone(), move |observer_ref| {
+          observe_started(observer_ref.borrow());
+          let _ = run_observer(observer_ref.borrow());
+        }, move |observer_ref| {});
+        while true {
+          let slot = group.reserve();
+          match listener.accept() {
+            Ok(stream) => {
+              let store = shared.clone();
+              let auth_store = users.clone();
+              let obs_ref = obs.clone();
+              let cfg_ref = shared_cfg.clone();
+              slot.start(http.conn(stream), move |connection| {
+                http.serve_conn(&connection, &http.default_limits(), |request| handle_request(&store, &auth_store, obs_ref.borrow(), cfg_ref.borrow(), &request));
+              }, |connection| {
+                http.abort_conn(connection, &http.default_limits());
+              });
+            }
+            Err(_) => {}
+          }
+        }
+        return 0;
+      });
+    }
+    Err(_) => {
+      return 1;
+    }
+  }
+}
