@@ -1,0 +1,338 @@
+module tests.stage7
+  targets server
+  trust none
+
+use agora_auth.Auth;
+use agora_auth.close_auth;
+use agora_auth.open_auth;
+use agora_auth.sign_up;
+use agora_auth.start_session;
+use agora_http.run_periodic_purge;
+use agora_observe.short_sub;
+use agora_observe.status_class;
+use agora_observe.timestamp;
+use agora_service.close_service;
+use agora_service.create_profile;
+use agora_service.default_post_limit;
+use agora_service.default_post_window;
+use agora_service.enable_attachments;
+use agora_service.follow;
+use agora_service.notifications;
+use agora_service.open_service;
+use agora_service.resolve_subject_subs;
+use agora_service.service_db_id;
+use agora_service.set_email_notification;
+use agora_service.subject_sub;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.error.DbError;
+use db.relation.rel_insert;
+use db.types.Value;
+use rune_auth.hex;
+
+fn seed_user(auth: &mut Auth, name: &String, now: Int) -> Result<Bytes, Bool>
+  intent "配備試験用のアカウントと永続セッションを作成して token・sub をファイルへ書き出す"
+  requires none
+  ensures none
+  effects fs, random, task.suspend
+{
+  let id = sign_up(&mut auth, &name.as_bytes(), &Secret.from_bytes("stage7 deployment test passphrase".as_bytes()), now)?;
+  let token = start_session(&mut auth, &id, now, 7200)?;
+  let tok_file = name.as_bytes().concat(&".token".as_bytes()).to_string_utf8().unwrap_or("");
+  let sub_file = name.as_bytes().concat(&".sub".as_bytes()).to_string_utf8().unwrap_or("");
+  fs.write_bytes(&Path.new(&tok_file), &hex(&token.expose()), 64).map_err(|e| false)?;
+  fs.write_bytes(&Path.new(&sub_file), &hex(&id), 32).map_err(|e| false)?;
+  return Ok(id);
+}
+
+fn prepare_inner() -> Result<Bool, Bool>
+  intent "alice・bob・carol・operator の利用者とプロフィール・メール通知設定を実 DB へ準備する"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  let now = clock.unix_seconds().unwrap_or(-1);
+  if now < 0 {
+    return Err(false);
+  }
+  let mut auth = open_auth("users", "sessions", 4096)?;
+  let alice = seed_user(&mut auth, &"alice", now)?;
+  let bob = seed_user(&mut auth, &"bob", now)?;
+  let carol = seed_user(&mut auth, &"carol", now)?;
+  let operator = seed_user(&mut auth, &"operator", now)?;
+  let _ = close_auth(auth);
+
+  let mut operators = List.new();
+  operators.push(operator.clone());
+  let mut service = open_service("buzz", operators, default_post_limit(), default_post_window()).map_err(|e| false)?;
+  enable_attachments(&mut service, "images", now).map_err(|e| false)?;
+  create_profile(&mut service, &alice, &"stage7_secret_handle_alice", &"SecretAliceDisplay", now).map_err(|e| false)?;
+  create_profile(&mut service, &bob, &"stage7_secret_handle_bob", &"SecretBobDisplay", now).map_err(|e| false)?;
+  create_profile(&mut service, &carol, &"stage7_secret_handle_carol", &"SecretCarolDisplay", now).map_err(|e| false)?;
+  create_profile(&mut service, &operator, &"stage7_secret_handle_op", &"SecretOpDisplay", now).map_err(|e| false)?;
+  set_email_notification(&mut service, &alice, true, "stage7-secret-email@example.invalid").map_err(|e| false)?;
+  close_service(service).map_err(|e| false)?;
+  return Ok(true);
+}
+
+pub fn prepare() -> Int
+  intent "段 7 配備試験用の初期データを用意する"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  if prepare_inner().is_ok() {
+    return 0;
+  }
+  return 1;
+}
+
+fn bench_sub(n: Int) -> Bytes
+  intent "タイムライン実測用の一意な 16 バイト主体 ID"
+  requires none
+  ensures none
+  effects none
+{
+  let mut id = Bytes.new();
+  id.push(183);
+  id.push(n / 256);
+  id.push(n % 256);
+  while id.byte_len() < 16 {
+    id.push(0);
+  }
+  return id;
+}
+
+fn bench_handle(n: Int) -> String
+  intent "タイムライン実測用の一意なハンドル"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = "bench".as_bytes();
+  name.push(97 + n / 676);
+  name.push(97 + n / 26 % 26);
+  name.push(97 + n % 26);
+  return name.to_string_utf8().unwrap_or("");
+}
+
+fn bench_post_row(id: Int, author: Int, created: Int) -> List<Value>
+  intent "タイムライン実測用の投稿行を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.IntVal(id));
+  row.push(Value.IntVal(author));
+  row.push(Value.StrVal("stage7 timeline benchmark post"));
+  row.push(Value.IntVal(0));
+  row.push(Value.IntVal(created));
+  while row.len() < 11 {
+    row.push(Value.IntVal(0));
+  }
+  return row;
+}
+
+fn seed_timeline_rows(viewer_sub: &Bytes, now: Int) -> Result<Bool, DbError>
+  intent "2,000 フォロー・窓内 2,000 投稿・窓外 2,000 投稿（および主体 2 の 100 投稿）を単一トランザクションで投入する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = open_database("buzz", service_db_id())?;
+  let mut tx = begin_tx(&mut database)?;
+  let mut viewer_profile = List.new();
+  viewer_profile.push(Value.BytesVal(viewer_sub.clone()));
+  viewer_profile.push(Value.IntVal(1));
+  viewer_profile.push(Value.StrVal("benchviewer"));
+  viewer_profile.push(Value.StrVal("BenchViewer"));
+  viewer_profile.push(Value.IntVal(now - 864000));
+  viewer_profile.push(Value.IntVal(now - 864000));
+  rel_insert(&database, &mut tx, &"profiles", &viewer_profile)?;
+
+  let mut n = 2;
+  while n <= 2001 {
+    let mut profile = List.new();
+    profile.push(Value.BytesVal(bench_sub(n)));
+    profile.push(Value.IntVal(n));
+    profile.push(Value.StrVal(bench_handle(n)));
+    profile.push(Value.StrVal("BenchAuthor"));
+    profile.push(Value.IntVal(now - 864000));
+    profile.push(Value.IntVal(now - 864000));
+    rel_insert(&database, &mut tx, &"profiles", &profile)?;
+
+    let mut key = Bytes.new();
+    let mut count = 0;
+    while count < 16 {
+      let mut byte = 0;
+      if count == 7 {
+        byte = 1;
+      }
+      if count == 14 {
+        byte = n / 256;
+      }
+      if count == 15 {
+        byte = n % 256;
+      }
+      key.push(byte);
+      count = count + 1;
+    }
+    let mut edge = List.new();
+    edge.push(Value.BytesVal(key));
+    edge.push(Value.IntVal(1));
+    edge.push(Value.IntVal(n));
+    edge.push(Value.IntVal(now - 86400));
+    rel_insert(&database, &mut tx, &"follows", &edge)?;
+
+    // 直近 7 日窓内 2,000 投稿 + 窓外 2,000 投稿
+    rel_insert(&database, &mut tx, &"posts", &bench_post_row(n, n, now - 60 - n % 3600))?;
+    rel_insert(&database, &mut tx, &"posts", &bench_post_row(n + 2000, n, now - 700000 - n % 3600))?;
+    n = n + 1;
+  }
+
+  // 主体 2 の追加投稿 99 件（合計 100 件の窓内投稿で主体別タイムラインを計測）
+  let mut k = 1;
+  while k <= 99 {
+    rel_insert(&database, &mut tx, &"posts", &bench_post_row(5000 + k, 2, now - 120 - k * 10))?;
+    k = k + 1;
+  }
+
+  tx_commit(&mut tx, &mut database)?;
+  close_database(database)?;
+  return Ok(true);
+}
+
+fn seed_timeline_inner() -> Result<Bool, Bool>
+  intent "タイムライン応答時間実測用の DB と認証済みセッションを作成する"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  let now = clock.unix_seconds().unwrap_or(-1);
+  if now < 0 {
+    return Err(false);
+  }
+  let mut auth = open_auth("users", "sessions", 4096)?;
+  let viewer = seed_user(&mut auth, &"viewer", now)?;
+  let _ = close_auth(auth);
+
+  let mut service = open_service("buzz", List.new(), default_post_limit(), default_post_window()).map_err(|e| false)?;
+  enable_attachments(&mut service, "images", now).map_err(|e| false)?;
+  close_service(service).map_err(|e| false)?;
+
+  seed_timeline_rows(&viewer, now).map_err(|e| false)?;
+  fs.write_bytes(&Path.new(&"author2.sub"), &hex(&bench_sub(2)), 32).map_err(|e| false)?;
+  return Ok(true);
+}
+
+pub fn seed_timeline() -> Int
+  intent "タイムライン応答時間実測用の DB（2,000 フォロー・窓内 2,000・窓外 2,000 投稿）を構築する"
+  requires none
+  ensures none
+  effects clock, fs, random, task.suspend
+{
+  if seed_timeline_inner().is_ok() {
+    return 0;
+  }
+  return 1;
+}
+
+fn unit_purge_and_subject_check() -> Result<Bool, Bool>
+  intent "定期回収で期限切れ通知がメモリと DB から削除され再起動後も復活しないことと、主体番号から sub への逆引きを確認する"
+  requires none
+  ensures none
+  effects fs
+{
+  let alice = bench_sub(11);
+  let bob = bench_sub(12);
+  let mut service = open_service("unit_purge_db", List.new(), default_post_limit(), default_post_window()).map_err(|e| false)?;
+  let pa = create_profile(&mut service, &alice, &"unit_alice", &"UnitAlice", 1000).map_err(|e| false)?;
+  let pb = create_profile(&mut service, &bob, &"unit_bob", &"UnitBob", 1000).map_err(|e| false)?;
+  let resolved_a = subject_sub(&mut service, pa.subject).map_err(|e| false)?;
+  if resolved_a != alice {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  let mut ids = List.new();
+  ids.push(pa.subject);
+  ids.push(pb.subject);
+  let resolved_list = resolve_subject_subs(&mut service, &ids).map_err(|e| false)?;
+  let first_ok = match resolved_list.get(0) {
+    Some(s) => s == alice,
+    None => false,
+  };
+  let second_ok = match resolved_list.get(1) {
+    Some(s) => s == bob,
+    None => false,
+  };
+  if resolved_list.len() != 2 || !first_ok || !second_ok {
+    let _ = close_service(service);
+    return Err(false);
+  }
+
+  let _ = follow(&mut service, &bob, &alice, 1000).map_err(|e| false)?;
+  let before = notifications(&mut service, &alice, 1000).map_err(|e| false)?;
+  if before.items.len() != 1 {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  // 保持期限（90 日 = 7,776,000 秒）超過後に定期回収を 1 周期実行
+  let purged = run_periodic_purge(&mut service, 1000 + 7776001);
+  if purged != 1 {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  // 期限前時刻で照会しても 0 件（メモリから削除済み）
+  let after_mem = notifications(&mut service, &alice, 1000).map_err(|e| false)?;
+  if !after_mem.items.is_empty() {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  close_service(service).map_err(|e| false)?;
+
+  // 再起動相当で開き直し、DB からも削除されていることを確認
+  let mut reopened = open_service("unit_purge_db", List.new(), default_post_limit(), default_post_window()).map_err(|e| false)?;
+  let after_db = notifications(&mut reopened, &alice, 1000).map_err(|e| false)?;
+  close_service(reopened).map_err(|e| false)?;
+  if !after_db.items.is_empty() {
+    return Err(false);
+  }
+  return Ok(true);
+}
+
+pub fn unit_check() -> Int
+  intent "観測ユーティリティ・主体 ID 逆引き・定期通知回収の契約を評価器とネイティブで確認する"
+  requires none
+  ensures none
+  effects console, fs
+{
+  let mut sample = Bytes.new();
+  sample.push(171);
+  sample.push(205);
+  sample.push(18);
+  sample.push(52);
+  while sample.byte_len() < 16 {
+    sample.push(255);
+  }
+  if status_class(201) != "2xx" || status_class(429) != "4xx" || status_class(503) != "5xx" {
+    console.log(&"bad status_class");
+    return 1;
+  }
+  if short_sub(&sample) != "abcd1234" {
+    console.log(&"bad short_sub");
+    return 2;
+  }
+  if timestamp(0) != "1970-01-01T00:00:00.000Z" || timestamp(1700000000) != "2023-11-14T22:13:20.000Z" {
+    console.log(&"bad timestamp");
+    return 3;
+  }
+  if unit_purge_and_subject_check().is_err() {
+    console.log(&"bad purge_or_subject");
+    return 4;
+  }
+  console.log(&"stage7 unit ok");
+  return 0;
+}

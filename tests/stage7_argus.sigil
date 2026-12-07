@@ -1,0 +1,37 @@
+module stage7_argus
+  targets server
+  trust none
+
+use argus_receive.default_config;
+use argus_receive.listen_on;
+use argus_receive.open_hub;
+use argus_receive.serve;
+use argus_receive.share_hub;
+use argus_receive.with_listen;
+
+pub fn main() -> Int
+  intent "固定版 argus-observe の受信口を指定ポート（既定 0）で起動する"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.server, task
+{
+  let db_path = env.get(&"ARGUS_TEST_DB").unwrap_or("argus-test");
+  let port = env.get(&"ARGUS_TEST_PORT").unwrap_or("0").parse_int().unwrap_or(0);
+  if port < 0 || port > 65535 {
+    return 2;
+  }
+  let config = with_listen(default_config(db_path), "127.0.0.1", port);
+  match open_hub(config.clone()) {
+    Ok(hub) => {
+      match listen_on(&config) {
+        Ok(listener) => {
+          console.log(&listener.local_port());
+          return serve(&listener, &share_hub(hub));
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return 1;
+}

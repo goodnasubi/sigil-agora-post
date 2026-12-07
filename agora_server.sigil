@@ -1,0 +1,150 @@
+module agora_server
+  targets server
+  trust none
+
+use agora_auth.open_auth;
+use agora_http.serve_agora;
+use agora_http.server_config;
+use agora_service.default_post_limit;
+use agora_service.default_post_window;
+use agora_service.enable_attachments;
+use agora_service.open_service;
+use sigix.text.hex_value;
+use sigix.text.parse_dec;
+
+fn env_int(name: &String, fallback: Int) -> Option<Int>
+  intent "環境変数から非負整数を読む。未設定は既定値、不正値は None"
+  requires none
+  ensures none
+  effects env
+{
+  match env.get(&name) {
+    None => {
+      return Some(fallback);
+    }
+    Some(text) => {
+      if text.is_empty() {
+        return Some(fallback);
+      }
+      return parse_dec(&text.as_bytes());
+    }
+  }
+}
+
+fn join_path(dir: &String, leaf: &String) -> String
+  intent "データディレクトリと下位名を結合する"
+  requires none
+  ensures none
+  effects none
+{
+  if dir.is_empty() || dir == "." {
+    return leaf.clone();
+  }
+  let mut out = dir.as_bytes();
+  if out.get(out.byte_len() - 1).unwrap_or(0) != 47 {
+    out.push(47);
+  }
+  out.extend(&leaf.as_bytes());
+  return out.to_string_utf8().unwrap_or(leaf.clone());
+}
+
+fn parse_hex_16(text: &String) -> Option<Bytes>
+  intent "32 桁 hex の主体 ID を 16 バイトへ復号する"
+  requires none
+  ensures none
+  effects none
+{
+  let hex_bytes = text.as_bytes();
+  if hex_bytes.byte_len() != 32 {
+    return None;
+  }
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    let hi = hex_value(hex_bytes.get(i).unwrap_or(0));
+    let lo = hex_value(hex_bytes.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    out.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(out);
+}
+
+pub fn main() -> Int
+  intent "環境変数から配備設定を検証して Buzz HTTP サーバーを常駐起動する"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let port = match env_int(&"AGORA_PORT", 0) {
+    Some(v) => v,
+    None => 0,
+  };
+  let sanitizer_port = match env_int(&"AGORA_SANITIZER_PORT", 0) {
+    Some(v) => v,
+    None => 0,
+  };
+  let argus_port = match env_int(&"AGORA_ARGUS_PORT", 0) {
+    Some(v) => v,
+    None => -1,
+  };
+  let iterations = match env_int(&"AGORA_PBKDF2_ITERATIONS", 600000) {
+    Some(v) => v,
+    None => 0,
+  };
+  let post_limit = match env_int(&"AGORA_POST_LIMIT", default_post_limit()) {
+    Some(v) => v,
+    None => 0,
+  };
+  let post_window = match env_int(&"AGORA_POST_WINDOW", default_post_window()) {
+    Some(v) => v,
+    None => 0,
+  };
+  if port < 1 || port > 65535 || sanitizer_port < 1 || sanitizer_port > 65535 || argus_port < 0 || argus_port > 65535 || iterations < 4096 || post_limit < 1 || post_window < 1 {
+    return 2;
+  }
+  let data_dir = env.get(&"AGORA_DATA_DIR").unwrap_or(".");
+  let expected_origin = env.get(&"AGORA_ORIGIN").unwrap_or("");
+  let mut operators = List.new();
+  match env.get(&"AGORA_OPERATOR_SUB") {
+    Some(op_hex) => {
+      if !op_hex.is_empty() {
+        match parse_hex_16(&op_hex) {
+          Some(op_sub) => {
+            operators.push(op_sub);
+          }
+          None => {
+            return 2;
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  let now = clock.unix_seconds().unwrap_or(-1);
+  if now < 0 {
+    return 3;
+  }
+  match open_service(join_path(&data_dir, &"buzz"), operators, post_limit, post_window) {
+    Ok(opened) => {
+      let mut service = opened;
+      if enable_attachments(&mut service, join_path(&data_dir, &"images"), now).is_err() {
+        return 3;
+      }
+      match open_auth(join_path(&data_dir, &"users"), join_path(&data_dir, &"sessions"), iterations) {
+        Ok(auth) => {
+          let cfg = server_config(port, sanitizer_port, argus_port, expected_origin);
+          return serve_agora(service, auth, cfg);
+        }
+        Err(_) => {
+          return 3;
+        }
+      }
+    }
+    Err(_) => {
+      return 3;
+    }
+  }
+}
