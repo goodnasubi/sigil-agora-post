@@ -16396,7 +16396,7 @@ fn is_suspended(store: &Store, subject: Int) -> Bool
   return false;
 }
 
-fn can_act(store: &Store, actor: &Principal) -> Bool
+pub fn can_act(store: &Store, actor: &Principal) -> Bool
   intent "Check whether a principal is invited, authenticated, and not suspended"
   requires none
   ensures none

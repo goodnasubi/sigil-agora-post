@@ -1,0 +1,412 @@
+module agora_attachments_http
+  targets server
+  trust none
+
+use agora_auth.Auth;
+use agora_auth.authenticate;
+use agora_service.Service;
+use agora_service.ServiceError;
+use agora_service.attachment_byte_limit;
+use agora_service.attachment_is_public;
+use agora_service.create_post_with_attachments;
+use agora_service.delete_own_post;
+use agora_service.get_post_public;
+use agora_service.public_attachments;
+use agora_service.purge_attachments;
+use agora_service.register_sanitized_attachment;
+use sigix.proxy.exchange;
+use sigix.respparse.parse_response;
+use sigix.text.decimal;
+use sigix.text.hex_value;
+use sigix.text.parse_dec;
+use sigix.text.sub;
+
+struct PostInput {
+  operation: String,
+  body: String,
+  attachments: List<String>,
+}
+
+fn reply(status: Int, body: Bytes) -> HttpResponse
+  intent "本文や資格情報をログに出さず、API 応答を no-store で返す"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes());
+}
+
+fn error_reply(e: &ServiceError) -> HttpResponse
+  intent "サービスのエラーを、内部情報を含まない HTTP 状態に変える"
+  requires none
+  ensures none
+  effects none
+{
+  let code = match e {
+    ServiceError.InvalidInput => 400,
+    ServiceError.Unauthenticated => 401,
+    ServiceError.Forbidden => 403,
+    ServiceError.NotFound => 404,
+    ServiceError.Conflict => 409,
+    ServiceError.RateLimited(_) => 429,
+    _ => 503,
+  };
+  return reply(code, Bytes.new());
+}
+
+fn bearer(req: &HttpRequest) -> Option<Secret>
+  intent "Authorization の Bearer に入った 32 バイトのセッション秘密値を十六進から復号する"
+  requires none
+  ensures none
+  effects none
+{
+  let header = req.header(&"authorization").unwrap_or(Bytes.new());
+  if header.byte_len() != 71 || sub(&header, 0, 7) != "Bearer ".as_bytes() {
+    return None;
+  }
+  let mut token = Bytes.new();
+  let mut i = 7;
+  while i < 71 {
+    let left = hex_value(header.get(i).unwrap_or(0));
+    let right = hex_value(header.get(i + 1).unwrap_or(0));
+    if left < 0 || right < 0 {
+      return None;
+    }
+    token.push(left * 16 + right);
+    i = i + 2;
+  }
+  return Some(Secret.from_bytes(token));
+}
+
+fn decode_post(req: &HttpRequest) -> Option<PostInput>
+  intent "投稿要求から操作 ID・本文と添付 ID の配列を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  if req.body_len() > 8192 {
+    return None;
+  }
+  let doc = json.parse(&req.body()).ok()?;
+  let nodes = doc.nodes();
+  let fields = match nodes.get(doc.root()) {
+    Some(JsonNode.Object(f)) => Some(f.clone()),
+    _ => None,
+  }?;
+  let mut operation = "";
+  let mut body = "";
+  let mut has_body = false;
+  let mut attachments = List.new();
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(field) => {
+        let key = field.name();
+        match nodes.get(field.index()) {
+          Some(JsonNode.Str(value)) => {
+            if key == "operation_id" {
+              operation = value.clone();
+            } else if key == "body" {
+              body = value.clone();
+              has_body = true;
+            } else {
+              return None;
+            }
+          }
+          Some(JsonNode.Array(values)) => {
+            if key != "attachments" || values.len() > 4 {
+              return None;
+            }
+            let mut j = 0;
+            while j < values.len() {
+              match nodes.get(values.get(j).map(|x| x + 0).unwrap_or(-1)) {
+                Some(JsonNode.Str(name)) => {
+                  attachments.push(name.clone());
+                }
+                _ => {
+                  return None;
+                }
+              }
+              j = j + 1;
+            }
+          }
+          _ => {
+            return None;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if operation.is_empty() || operation.byte_len() > 128 || !has_body {
+    return None;
+  }
+  return Some(PostInput { operation: operation, body: body, attachments: attachments });
+}
+
+fn upload(service: &Lock<Service>, req: &HttpRequest, actor: &Bytes, port: Int, now: Int) -> HttpResponse
+  intent "画像の実データを専用処理で検査・再符号化し、成功した画像だけを登録する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let size = req.body_len();
+  if size > attachment_byte_limit() {
+    return reply(413, Bytes.new());
+  }
+  let media = req.header(&"content-type").unwrap_or(Bytes.new());
+  if media != "image/jpeg".as_bytes() && media != "image/png".as_bytes() && media != "image/webp".as_bytes() {
+    return reply(415, Bytes.new());
+  }
+  let mut wire = "POST /sanitize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: ".as_bytes();
+  wire.extend(&media);
+  wire.extend(&"\r\nContent-Length: ".as_bytes());
+  wire.extend(&decimal(size));
+  wire.extend(&"\r\n\r\n".as_bytes());
+  wire.extend(&req.body());
+  let max_output = attachment_byte_limit() + 1;
+  let answer = exchange("127.0.0.1", port, wire, false, max_output, 500, 5000);
+  let mut image = Bytes.new();
+  match parse_response(&answer, false, max_output) {
+    Some(upstream) => {
+      if upstream.status != 200 {
+        return reply(400, Bytes.new());
+      }
+      image = upstream.body.clone();
+    }
+    None => {
+      return reply(503, Bytes.new());
+    }
+  }
+  let extension = match image.get(0).unwrap_or(0) {
+    74 => ".jpg",
+    80 => ".png",
+    87 => ".webp",
+    _ => "",
+  };
+  if extension.is_empty() {
+    return reply(503, Bytes.new());
+  }
+  match service.acquire() {
+    Ok(guard) => {
+      let mut locked = guard;
+      let store = locked.get_mut();
+      return match register_sanitized_attachment(&mut store, &actor, &extension, &sub(&image, 1, image.byte_len()), now) {
+        Ok(name) => reply(201, name.as_bytes()),
+        Err(e) => error_reply(&e),
+      };
+    }
+    Err(_) => {
+      return reply(503, Bytes.new());
+    }
+  }
+}
+
+fn read_post(service: &Lock<Service>, post_id: Int) -> HttpResponse
+  intent "公開投稿の本文と添付 ID を同じストアの状態から返す"
+  requires none
+  ensures none
+  effects fs, task.share, task.suspend
+{
+  match service.acquire() {
+    Ok(guard) => {
+      let mut locked = guard;
+      let store = locked.get_mut();
+      return match get_post_public(&store, post_id) {
+        Ok(post) => match public_attachments(&mut store, post_id) {
+          Ok(names) => post_json(post.id, &post.body, post.is_tombstone, &names),
+          Err(e) => error_reply(&e),
+        },
+        Err(e) => error_reply(&e),
+      };
+    }
+    Err(_) => {
+      return reply(503, Bytes.new());
+    }
+  }
+}
+
+fn post_json(post_id: Int, body: &String, tombstone: Bool, names: &List<String>) -> HttpResponse
+  intent "投稿本文・墓標状態・順序付きの添付 ID を JSON にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = List.new();
+  let mut entries = List.new();
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(name) => {
+        entries.push(nodes.len());
+        nodes.push(JsonNode.Str(name.clone()));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut fields = List.new();
+  fields.push(JsonField.new("id", nodes.len()));
+  nodes.push(JsonNode.Int(post_id));
+  fields.push(JsonField.new("body", nodes.len()));
+  nodes.push(JsonNode.Str(body.clone()));
+  fields.push(JsonField.new("is_tombstone", nodes.len()));
+  nodes.push(JsonNode.Bool(tombstone));
+  fields.push(JsonField.new("attachments", nodes.len()));
+  nodes.push(JsonNode.Array(entries));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return match json.stringify(&JsonValue.new(nodes, root)) {
+    Ok(data) => HttpResponse.new(200, data).with_header(&"content-type", &"application/json".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()),
+    Err(_) => reply(503, Bytes.new()),
+  };
+}
+
+pub fn handle_attachment_request(service: &Lock<Service>, auth: &Lock<Auth>, sanitizer_port: Int, req: &HttpRequest) -> HttpResponse
+  intent "添付登録、添付付き投稿、削除と sigix の静的認可照会の HTTP 入口"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let path = req.path();
+  let method = req.method();
+  if method == "POST" && path == "/static-auth".as_bytes() {
+    match service.acquire() {
+      Ok(guard) => {
+        let mut locked = guard;
+        let store = locked.get_mut();
+        if attachment_is_public(&mut store, &req.body()) {
+          return reply(200, "1".as_bytes());
+        }
+      }
+      Err(_) => {}
+    }
+    return reply(404, Bytes.new());
+  }
+  let is_upload = method == "POST" && path == "/api/attachments".as_bytes();
+  let is_post = method == "POST" && path == "/api/posts".as_bytes();
+  let item_path = sub(&path, 0, 11) == "/api/posts/".as_bytes();
+  let is_delete = method == "DELETE" && item_path;
+  let post_id = parse_dec(&sub(&path, 11, path.byte_len())).unwrap_or(0);
+  if method == "GET" && item_path {
+    if post_id <= 0 {
+      return reply(400, Bytes.new());
+    }
+    return read_post(&service, post_id);
+  }
+  if !is_upload && !is_post && !is_delete {
+    return reply(404, Bytes.new());
+  }
+  let now = clock.unix_seconds().unwrap_or(-1);
+  if now < 0 {
+    return reply(503, Bytes.new());
+  }
+  let token = bearer(&req);
+  let mut actor = Bytes.new();
+  match auth.acquire() {
+    Ok(guard) => {
+      let mut locked = guard;
+      let sessions = locked.get_mut();
+      match token {
+        Some(secret) => {
+          match authenticate(&mut sessions, &secret, now) {
+            Some(subject) => {
+              actor = subject;
+            }
+            None => {
+              return reply(401, Bytes.new());
+            }
+          }
+        }
+        None => {
+          return reply(401, Bytes.new());
+        }
+      }
+    }
+    Err(_) => {
+      return reply(503, Bytes.new());
+    }
+  }
+  if is_upload {
+    return upload(&service, &req, &actor, sanitizer_port, now);
+  }
+  match service.acquire() {
+    Ok(guard) => {
+      let mut locked = guard;
+      let store = locked.get_mut();
+      if is_post {
+        return match decode_post(&req) {
+          Some(input) => match create_post_with_attachments(&mut store, &actor, &input.operation, &input.body, &input.attachments, now) {
+            Ok(id) => reply(201, decimal(id)),
+            Err(e) => error_reply(&e),
+          },
+          None => reply(400, Bytes.new()),
+        };
+      }
+      if post_id <= 0 {
+        return reply(400, Bytes.new());
+      }
+      return match delete_own_post(&mut store, &actor, post_id, now) {
+        Ok(_) => reply(204, Bytes.new()),
+        Err(e) => error_reply(&e),
+      };
+    }
+    Err(_) => {
+      return reply(503, Bytes.new());
+    }
+  }
+}
+
+pub fn serve_attachments(service: Service, auth: Auth, port: Int, sanitizer_port: Int) -> Int
+  intent "ループバック上で API と静的認可を受け付け、毎分期限切れ添付を回収する"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  let limits = http.default_limits();
+  match net.listen(&"127.0.0.1", port, limits.backlog()) {
+    Ok(listener) => {
+      let shared = Lock.new(service);
+      let users = Lock.new(auth);
+      return task.roots(limits.conns(), |group| {
+        let collector = group.reserve();
+        collector.start(shared.clone(), |service_lock| {
+          while true {
+            task.sleep(60000);
+            let now = clock.unix_seconds().unwrap_or(-1);
+            if now >= 0 {
+              match service_lock.acquire() {
+                Ok(guard) => {
+                  let mut locked = guard;
+                  let store = locked.get_mut();
+                  let _ = purge_attachments(&mut store, now);
+                }
+                Err(_) => {}
+              }
+            }
+          }
+        }, |service_lock| {});
+        while true {
+          let slot = group.reserve();
+          match listener.accept() {
+            Ok(stream) => {
+              let store = shared.clone();
+              let auth_store = users.clone();
+              slot.start(http.conn(stream), move |connection| {
+                http.serve_conn(&connection, &http.default_limits(), |request| handle_attachment_request(&store, &auth_store, sanitizer_port, &request));
+              }, |connection| {
+                http.abort_conn(connection, &http.default_limits());
+              });
+            }
+            Err(_) => {}
+          }
+        }
+        return 0;
+      });
+    }
+    Err(_) => {
+      return 1;
+    }
+  }
+}
