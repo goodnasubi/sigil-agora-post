@@ -747,9 +747,23 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
             st, _, _ = full_req("PUT", f"/api/users/{subs['alice']}/follow", token=tokens["bob"])
             assert st == 204, st
             st, h, b = full_req("GET", f"/api/users/{subs['bob']}/following", token=tokens["bob"])
-            assert st == 200 and h.get("cache-control") == "private, no-store" and json.loads(b)["count"] == 1
+            assert st == 200 and h.get("cache-control") == "private, no-store"
+            following_doc = json.loads(b)
+            assert following_doc["owner"] == subs["bob"], following_doc
+            assert following_doc["count"] == 1 and following_doc["subjects"] == [subs["alice"]], following_doc
+            # Follow list subject must be directly usable in /api/users/<sub>/follow
+            listed_follow_sub = following_doc["subjects"][0]
+            st, _, _ = full_req("DELETE", f"/api/users/{listed_follow_sub}/follow", token=tokens["bob"])
+            assert st == 204, st
+            st, _, b = full_req("GET", f"/api/users/{subs['bob']}/following", token=tokens["bob"])
+            assert st == 200 and json.loads(b)["subjects"] == []
+            st, _, _ = full_req("PUT", f"/api/users/{listed_follow_sub}/follow", token=tokens["bob"])
+            assert st == 204, st
+
             st, _, b = full_req("GET", f"/api/users/{subs['alice']}/followers", token=tokens["alice"])
-            assert st == 200 and json.loads(b)["count"] == 1
+            followers_doc = json.loads(b)
+            assert st == 200 and followers_doc["owner"] == subs["alice"], followers_doc
+            assert followers_doc["count"] == 1 and followers_doc["subjects"] == [subs["bob"]], followers_doc
             # Owner-only graph visibility
             st, _, _ = full_req("GET", f"/api/users/{subs['alice']}/followers", token=tokens["bob"])
             assert st == 403, st
@@ -810,6 +824,7 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
             st, _, b = full_req("GET", f"/api/posts/{post_id}")
             assert st == 200
             post_doc = json.loads(b)
+            assert post_doc["author"] == subs["alice"], post_doc
             assert post_doc["body"] == "stage7-secret-post-body-alpha" and post_doc["attachments"] == [att_id]
 
             # Published attachment readable via GET & HEAD through full chain with EXIF stripped & no-store
@@ -825,9 +840,11 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
             # Home timeline & user timeline
             st, h, b = full_req("GET", "/api/timeline/home?limit=20", token=tokens["bob"])
             assert st == 200 and h.get("cache-control") == "private, no-store"
-            assert any(item["id"] == post_id for item in json.loads(b)["items"])
+            home_items = json.loads(b)["items"]
+            assert any(item["id"] == post_id and item["author"] == subs["alice"] for item in home_items), home_items
             st, _, b = full_req("GET", f"/api/users/{subs['alice']}/posts?limit=20")
-            assert st == 200 and any(item["id"] == post_id for item in json.loads(b)["items"])
+            user_items = json.loads(b)["items"]
+            assert st == 200 and any(item["id"] == post_id and item["author"] == subs["alice"] for item in user_items), user_items
 
             # Reaction (like)
             st, _, _ = full_req("PUT", f"/api/posts/{post_id}/like", token=tokens["bob"])
@@ -846,7 +863,8 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
             reply_id = json.loads(b)["id"]
             st, h, b = full_req("GET", f"/api/posts/{post_id}/replies?limit=20")
             assert st == 200 and h.get("cache-control") == "private, no-store"
-            assert any(item["id"] == reply_id for item in json.loads(b)["items"])
+            reply_items = json.loads(b)["items"]
+            assert any(item["id"] == reply_id and item["author"] == subs["bob"] for item in reply_items), reply_items
 
             # Notifications (followed + liked + replied = 3 unread)
             st, h, b = full_req("GET", "/api/notifications", token=tokens["alice"])
@@ -854,6 +872,7 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
             notif_doc = json.loads(b)
             kinds = {item["kind"] for item in notif_doc["items"]}
             assert kinds == {"followed", "liked", "replied"}, notif_doc
+            assert all(item["actor"] == subs["bob"] for item in notif_doc["items"]), notif_doc
             assert notif_doc["unread_count"] == 3, notif_doc
             first_nid = notif_doc["items"][0]["id"]
             st, _, b = full_json("POST", "/api/notifications/read", token=tokens["alice"], payload={"notification_id": first_nid})
@@ -878,8 +897,11 @@ def run(deps_dir, app_bin, prep_bin, seed_bin):
 
             assert full_req("PUT", f"/api/users/{subs['bob']}/block", token=tokens["carol"])[0] == 204
             st, _, b = full_req("GET", "/api/blocks", token=tokens["carol"])
-            assert st == 200 and len(json.loads(b)["subjects"]) == 1
-            assert full_req("DELETE", f"/api/users/{subs['bob']}/block", token=tokens["carol"])[0] == 204
+            blocks_doc = json.loads(b)
+            assert st == 200 and blocks_doc["subjects"] == [subs["bob"]], blocks_doc
+            # Block list subject must be directly usable in /api/users/<sub>/block
+            listed_block_sub = blocks_doc["subjects"][0]
+            assert full_req("DELETE", f"/api/users/{listed_block_sub}/block", token=tokens["carol"])[0] == 204
 
             measurements["primary_journeys"] = {
                 "healthz": 200,

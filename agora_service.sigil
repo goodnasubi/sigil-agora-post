@@ -1079,6 +1079,79 @@ fn rel_scan_by_handle(service: &mut Service, tx: &mut Tx, bound: &Option<Value>)
   };
 }
 
+fn rel_scan_by_subject(service: &mut Service, tx: &mut Tx, bound: &Option<Value>) -> Result<List<List<Value>>, ServiceError>
+  intent "契約の主体番号の一意索引で行を探す"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_scan_index(&service.database, &mut tx, &subject_index(), &bound, &bound, &ScanOrder.Asc, 2) {
+    Ok(rows) => Ok(rows),
+    Err(e) => Err(abandon(&mut service, &mut tx, &e)),
+  };
+}
+
+pub fn subject_sub(service: &mut Service, subject: Int) -> Result<Bytes, ServiceError>
+  intent "契約の主体番号から対応する 16 バイトの利用者 ID を返す。無ければ NotFound"
+  requires none
+  ensures none
+  effects fs
+{
+  if subject <= 0 {
+    return Err(ServiceError.NotFound);
+  }
+  let mut tx = begin(&mut service)?;
+  let bound = Some(Value.IntVal(subject));
+  let scanned = rel_scan_by_subject(&mut service, &mut tx, &bound)?;
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return match scanned.get(0) {
+    Some(row) => Ok(profile_from_row(&row).sub),
+    None => Err(ServiceError.NotFound),
+  };
+}
+
+pub fn resolve_subject_subs(service: &mut Service, subjects: &List<Int>) -> Result<List<Bytes>, ServiceError>
+  intent "複数の契約主体番号を単一の読み取りトランザクションで 16 バイトの利用者 ID へ変換する"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut out = List.new();
+  if subjects.is_empty() {
+    return Ok(out);
+  }
+  let mut tx = begin(&mut service)?;
+  let mut i = 0;
+  while i < subjects.len() {
+    match subjects.get(i) {
+      Some(subject) => {
+        if subject <= 0 {
+          let _ = tx_rollback(&mut tx, &mut service.database);
+          return Err(ServiceError.Db("missing_profile"));
+        }
+        let bound = Some(Value.IntVal(subject));
+        let scanned = rel_scan_by_subject(&mut service, &mut tx, &bound)?;
+        match scanned.get(0) {
+          Some(row) => {
+            out.push(profile_from_row(&row).sub);
+          }
+          None => {
+            let _ = tx_rollback(&mut tx, &mut service.database);
+            return Err(ServiceError.Db("missing_profile"));
+          }
+        }
+      }
+      None => {
+        let _ = tx_rollback(&mut tx, &mut service.database);
+        return Err(ServiceError.Db("missing_profile"));
+      }
+    }
+    i = i + 1;
+  }
+  let _ = tx_rollback(&mut tx, &mut service.database);
+  return Ok(out);
+}
+
 pub fn create_profile(service: &mut Service, sub: &Bytes, handle: &String, display_name: &String, now: Int) -> Result<Profile, ServiceError>
   intent "認証済みの主体のプロフィールを作る。ハンドルは一意。主体ごとに 1 つだけ。招待は rune-auth への登録（所有者の CLI）で済んでいる前提"
   requires none

@@ -137,8 +137,9 @@ mkdir -p "$bin_dir" "$deps_dir"
 "$sigil" build --root "$buzz_root" "$buzz_root/tests/stage7.sigil" unit_check -o "$bin_dir/unit_check"
 
 # 単体契約を評価器・ネイティブの双方で確認
-"$sigil" run --root "$buzz_root" "$buzz_root/tests/stage7.sigil" unit_check > "$scratch/unit-eval.out"
-"$bin_dir/unit_check" > "$scratch/unit-native.out"
+mkdir -p "$scratch/unit-eval-wd" "$scratch/unit-native-wd"
+(cd "$scratch/unit-eval-wd" && "$sigil" run --root "$buzz_root" "$buzz_root/tests/stage7.sigil" unit_check) > "$scratch/unit-eval.out"
+(cd "$scratch/unit-native-wd" && "$bin_dir/unit_check") > "$scratch/unit-native.out"
 printf 'stage7 unit ok\n0\n' > "$scratch/unit-expected.out"
 diff -u "$scratch/unit-expected.out" "$scratch/unit-eval.out"
 diff -u "$scratch/unit-expected.out" "$scratch/unit-native.out"

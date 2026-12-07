@@ -35,14 +35,16 @@ use agora_service.mark_read_until;
 use agora_service.notifications;
 use agora_service.public_attachments;
 use agora_service.purge_attachments;
+use agora_service.purge_notifications;
 use agora_service.register_sanitized_attachment;
 use agora_service.replies;
+use agora_service.resolve_subject_subs;
+use agora_service.subject_sub;
 use agora_service.subject_timeline;
 use agora_service.unblock;
 use agora_service.unfollow;
 use agora_service.unlike;
 use contract.Cursor;
-use contract.FollowListView;
 use contract.NotificationKind;
 use contract.PostView;
 use contract.cursor;
@@ -214,6 +216,45 @@ fn decode_hex_bytes(data: &Bytes, expected_bytes: Int) -> Option<Bytes>
     i = i + 2;
   }
   return Some(out);
+}
+
+fn encode_hex_bytes(data: &Bytes) -> String
+  intent "バイト列を小文字十六進文字列へ符号化する"
+  requires none
+  ensures none
+  effects none
+{
+  let hex_chars = "0123456789abcdef".as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < data.byte_len() {
+    let b = data.get(i).unwrap_or(0);
+    out.push(hex_chars.get(b / 16).unwrap_or(48));
+    out.push(hex_chars.get(b % 16).unwrap_or(48));
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn resolve_sub_hexes(service: &mut Service, subjects: &List<Int>) -> Result<List<String>, ServiceError>
+  intent "内部の契約主体番号列を操作可能な 32 桁小文字 hex の sub 列へ変換する"
+  requires none
+  ensures none
+  effects fs
+{
+  let subs = resolve_subject_subs(&mut service, &subjects)?;
+  let mut out = List.new();
+  let mut i = 0;
+  while i < subs.len() {
+    match subs.get(i) {
+      Some(s) => {
+        out.push(encode_hex_bytes(&s));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(out);
 }
 
 fn bearer(req: &HttpRequest) -> Option<Secret>
@@ -547,7 +588,7 @@ fn attachment_json_reply(name: &String) -> HttpResponse
   };
 }
 
-fn push_post_node(nodes: &mut List<JsonNode>, view: &PostView, names: &List<String>) -> Int
+fn push_post_node(nodes: &mut List<JsonNode>, view: &PostView, author_sub: &String, names: &List<String>) -> Int
   intent "PostView と添付 ID 一覧を JSON ノードとして追加する"
   requires none
   ensures none
@@ -569,7 +610,7 @@ fn push_post_node(nodes: &mut List<JsonNode>, view: &PostView, names: &List<Stri
   fields.push(JsonField.new("id", nodes.len()));
   nodes.push(JsonNode.Int(view.id));
   fields.push(JsonField.new("author", nodes.len()));
-  nodes.push(JsonNode.Int(view.author));
+  nodes.push(JsonNode.Str(author_sub.clone()));
   fields.push(JsonField.new("body", nodes.len()));
   nodes.push(JsonNode.Str(view.body.clone()));
   fields.push(JsonField.new("is_tombstone", nodes.len()));
@@ -591,21 +632,21 @@ fn push_post_node(nodes: &mut List<JsonNode>, view: &PostView, names: &List<Stri
   return obj;
 }
 
-fn post_detail_json(view: &PostView, names: &List<String>) -> HttpResponse
+fn post_detail_json(view: &PostView, author_sub: &String, names: &List<String>) -> HttpResponse
   intent "投稿詳細を JSON で返す"
   requires none
   ensures none
   effects none
 {
   let mut nodes = List.new();
-  let root = push_post_node(&mut nodes, &view, &names);
+  let root = push_post_node(&mut nodes, &view, &author_sub, &names);
   return match json.stringify(&JsonValue.new(nodes, root)) {
     Ok(data) => json_reply(200, data, &"no-store"),
     Err(_) => plain_reply(503, Bytes.new()),
   };
 }
 
-fn timeline_json(tl: &Timeline) -> HttpResponse
+fn timeline_json(tl: &Timeline, author_subs: &List<String>) -> HttpResponse
   intent "タイムライン・返信一覧を JSON と private, no-store で返す"
   requires none
   ensures none
@@ -618,7 +659,11 @@ fn timeline_json(tl: &Timeline) -> HttpResponse
   while i < tl.page.items.len() {
     match tl.page.items.get(i) {
       Some(view) => {
-        item_indices.push(push_post_node(&mut nodes, &view, &empty));
+        let author_sub = match author_subs.get(i) {
+          Some(s) => s.clone(),
+          None => "",
+        };
+        item_indices.push(push_post_node(&mut nodes, &view, &author_sub, &empty));
       }
       None => {}
     }
@@ -650,7 +695,30 @@ fn timeline_json(tl: &Timeline) -> HttpResponse
   };
 }
 
-fn follow_list_json(view: &FollowListView) -> HttpResponse
+fn timeline_outcome(store: &mut Service, tl: &Timeline, route: String, post_id: Int, sshort: String) -> Outcome
+  intent "タイムラインの各投稿の author を 32 桁 hex sub へ解決して応答を作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut authors = List.new();
+  let mut i = 0;
+  while i < tl.page.items.len() {
+    match tl.page.items.get(i) {
+      Some(view) => {
+        authors.push(view.author);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return match resolve_sub_hexes(&mut store, &authors) {
+    Ok(author_subs) => outcome(timeline_json(&tl, &author_subs), route, post_id, sshort, ""),
+    Err(e) => outcome(error_reply(&e), route, post_id, sshort, error_reason(&e)),
+  };
+}
+
+fn follow_list_json(owner_sub: &String, count: Int, subject_subs: &List<String>) -> HttpResponse
   intent "本人専用のフォロー一覧を JSON で返す"
   requires none
   ensures none
@@ -659,11 +727,11 @@ fn follow_list_json(view: &FollowListView) -> HttpResponse
   let mut nodes = List.new();
   let mut subs = List.new();
   let mut i = 0;
-  while i < view.subjects.len() {
-    match view.subjects.get(i) {
+  while i < subject_subs.len() {
+    match subject_subs.get(i) {
       Some(s) => {
         subs.push(nodes.len());
-        nodes.push(JsonNode.Int(s));
+        nodes.push(JsonNode.Str(s.clone()));
       }
       None => {}
     }
@@ -671,9 +739,9 @@ fn follow_list_json(view: &FollowListView) -> HttpResponse
   }
   let mut fields = List.new();
   fields.push(JsonField.new("owner", nodes.len()));
-  nodes.push(JsonNode.Int(view.owner));
+  nodes.push(JsonNode.Str(owner_sub.clone()));
   fields.push(JsonField.new("count", nodes.len()));
-  nodes.push(JsonNode.Int(view.count));
+  nodes.push(JsonNode.Int(count));
   fields.push(JsonField.new("subjects", nodes.len()));
   nodes.push(JsonNode.Array(subs));
   let root = nodes.len();
@@ -684,7 +752,7 @@ fn follow_list_json(view: &FollowListView) -> HttpResponse
   };
 }
 
-fn blocks_json(list: &List<Int>) -> HttpResponse
+fn blocks_json(subject_subs: &List<String>) -> HttpResponse
   intent "本人専用のブロック一覧を JSON で返す"
   requires none
   ensures none
@@ -693,11 +761,11 @@ fn blocks_json(list: &List<Int>) -> HttpResponse
   let mut nodes = List.new();
   let mut subs = List.new();
   let mut i = 0;
-  while i < list.len() {
-    match list.get(i) {
+  while i < subject_subs.len() {
+    match subject_subs.get(i) {
       Some(s) => {
         subs.push(nodes.len());
-        nodes.push(JsonNode.Int(s));
+        nodes.push(JsonNode.Str(s.clone()));
       }
       None => {}
     }
@@ -727,7 +795,7 @@ fn kind_name(kind: &NotificationKind) -> String
   };
 }
 
-fn notifications_json(view: &NotificationListView) -> HttpResponse
+fn notifications_json(view: &NotificationListView, actor_subs: &List<String>) -> HttpResponse
   intent "通知一覧と未読数を JSON で返す"
   requires none
   ensures none
@@ -739,13 +807,17 @@ fn notifications_json(view: &NotificationListView) -> HttpResponse
   while i < view.items.len() {
     match view.items.get(i) {
       Some(n) => {
+        let actor_sub = match actor_subs.get(i) {
+          Some(s) => s.clone(),
+          None => "",
+        };
         let mut nf = List.new();
         nf.push(JsonField.new("id", nodes.len()));
         nodes.push(JsonNode.Int(n.id));
         nf.push(JsonField.new("kind", nodes.len()));
         nodes.push(JsonNode.Str(kind_name(&n.kind)));
         nf.push(JsonField.new("actor", nodes.len()));
-        nodes.push(JsonNode.Int(n.actor));
+        nodes.push(JsonNode.Str(actor_sub));
         nf.push(JsonField.new("target_post_id", nodes.len()));
         nodes.push(JsonNode.Int(n.target_post_id));
         nf.push(JsonField.new("created_at", nodes.len()));
@@ -960,7 +1032,10 @@ fn handle_post_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, r
           let store = locked.get_mut();
           return match get_post_public(&store, post_id) {
             Ok(post) => match public_attachments(&mut store, post_id) {
-              Ok(names) => outcome(post_detail_json(&post, &names), "posts_get", post_id, "", ""),
+              Ok(names) => match subject_sub(&mut store, post.author) {
+                Ok(author_bytes) => outcome(post_detail_json(&post, &encode_hex_bytes(&author_bytes), &names), "posts_get", post_id, "", ""),
+                Err(e) => outcome(error_reply(&e), "posts_get", post_id, "", error_reason(&e)),
+              },
               Err(e) => outcome(error_reply(&e), "posts_get", post_id, "", error_reason(&e)),
             },
             Err(e) => outcome(error_reply(&e), "posts_get", post_id, "", error_reason(&e)),
@@ -1022,7 +1097,7 @@ fn handle_post_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, r
                 let mut locked = guard;
                 let store = locked.get_mut();
                 return match replies(&mut store, &viewer, post_id, params.after, params.limit) {
-                  Ok(tl) => outcome(timeline_json(&tl), "posts_replies", post_id, sshort, ""),
+                  Ok(tl) => timeline_outcome(&mut store, &tl, "posts_replies", post_id, sshort),
                   Err(e) => outcome(error_reply(&e), "posts_replies", post_id, sshort, error_reason(&e)),
                 };
               }
@@ -1164,14 +1239,21 @@ fn handle_users_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, 
               Ok(guard) => {
                 let mut locked = guard;
                 let store = locked.get_mut();
+                let owner_sub = encode_hex_bytes(&actor);
                 if tail == "following".as_bytes() {
                   return match following(&mut store, &actor) {
-                    Ok(view) => outcome(follow_list_json(&view), route_name, 0, sshort, ""),
+                    Ok(view) => match resolve_sub_hexes(&mut store, &view.subjects) {
+                      Ok(subs) => outcome(follow_list_json(&owner_sub, view.count, &subs), route_name, 0, sshort, ""),
+                      Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
+                    },
                     Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
                   };
                 }
                 return match followers(&mut store, &actor) {
-                  Ok(view) => outcome(follow_list_json(&view), route_name, 0, sshort, ""),
+                  Ok(view) => match resolve_sub_hexes(&mut store, &view.subjects) {
+                    Ok(subs) => outcome(follow_list_json(&owner_sub, view.count, &subs), route_name, 0, sshort, ""),
+                    Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
+                  },
                   Err(e) => outcome(error_reply(&e), route_name, 0, sshort, error_reason(&e)),
                 };
               }
@@ -1233,7 +1315,7 @@ fn handle_users_sub(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, 
                     let mut locked = guard;
                     let store = locked.get_mut();
                     return match subject_timeline(&mut store, &viewer, &target_sub, params.after, params.limit) {
-                      Ok(tl) => outcome(timeline_json(&tl), "timeline_user", 0, sshort, ""),
+                      Ok(tl) => timeline_outcome(&mut store, &tl, "timeline_user", 0, sshort),
                       Err(e) => outcome(error_reply(&e), "timeline_user", 0, sshort, error_reason(&e)),
                     };
                   }
@@ -1333,7 +1415,7 @@ fn dispatch(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, cfg: &Se
                 let mut locked = guard;
                 let store = locked.get_mut();
                 return match home_timeline(&mut store, &actor, now, params.after, params.limit) {
-                  Ok(tl) => outcome(timeline_json(&tl), "timeline_home", 0, sshort, ""),
+                  Ok(tl) => timeline_outcome(&mut store, &tl, "timeline_home", 0, sshort),
                   Err(e) => outcome(error_reply(&e), "timeline_home", 0, sshort, error_reason(&e)),
                 };
               }
@@ -1359,7 +1441,10 @@ fn dispatch(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, cfg: &Se
             let mut locked = guard;
             let store = locked.get_mut();
             return match blocks(&mut store, &actor) {
-              Ok(list) => outcome(blocks_json(&list), "blocks_list", 0, sshort, ""),
+              Ok(list) => match resolve_sub_hexes(&mut store, &list) {
+                Ok(subs) => outcome(blocks_json(&subs), "blocks_list", 0, sshort, ""),
+                Err(e) => outcome(error_reply(&e), "blocks_list", 0, sshort, error_reason(&e)),
+              },
               Err(e) => outcome(error_reply(&e), "blocks_list", 0, sshort, error_reason(&e)),
             };
           }
@@ -1382,10 +1467,28 @@ fn dispatch(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer, cfg: &Se
           Ok(guard) => {
             let mut locked = guard;
             let store = locked.get_mut();
-            return match notifications(&mut store, &actor, now) {
-              Ok(view) => outcome(notifications_json(&view), "notifications_list", 0, sshort, ""),
-              Err(e) => outcome(error_reply(&e), "notifications_list", 0, sshort, error_reason(&e)),
-            };
+            match notifications(&mut store, &actor, now) {
+              Ok(view) => {
+                let mut actors = List.new();
+                let mut i = 0;
+                while i < view.items.len() {
+                  match view.items.get(i) {
+                    Some(n) => {
+                      actors.push(n.actor);
+                    }
+                    None => {}
+                  }
+                  i = i + 1;
+                }
+                return match resolve_sub_hexes(&mut store, &actors) {
+                  Ok(actor_subs) => outcome(notifications_json(&view, &actor_subs), "notifications_list", 0, sshort, ""),
+                  Err(e) => outcome(error_reply(&e), "notifications_list", 0, sshort, error_reason(&e)),
+                };
+              }
+              Err(e) => {
+                return outcome(error_reply(&e), "notifications_list", 0, sshort, error_reason(&e));
+              }
+            }
           }
           Err(_) => {
             return outcome(plain_reply(503, Bytes.new()), "notifications_list", 0, sshort, "lock_failed");
@@ -1459,8 +1562,19 @@ pub fn handle_request(service: &Lock<Service>, auth: &Lock<Auth>, obs: &Observer
   return res.response;
 }
 
+pub fn run_periodic_purge(service: &mut Service, now: Int) -> Int
+  intent "定期回収の 1 周期として期限切れの添付画像と保持期限切れ通知を削除し、回収件数の合計を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let purged_att = purge_attachments(&mut service, now).unwrap_or(0);
+  let purged_notif = purge_notifications(&mut service, now).unwrap_or(0);
+  return purged_att + purged_notif;
+}
+
 pub fn serve_agora(service: Service, auth: Auth, cfg: ServerConfig) -> Int
-  intent "ループバック上で全 API・静的認可・死活応答・添付回収・Argus 観測を常駐実行する"
+  intent "ループバック上で全 API・静的認可・死活応答・添付および通知の定期回収・Argus 観測を常駐実行する"
   requires none
   ensures none
   effects clock, fs, net, random, task
@@ -1483,7 +1597,7 @@ pub fn serve_agora(service: Service, auth: Auth, cfg: ServerConfig) -> Int
                 Ok(guard) => {
                   let mut locked = guard;
                   let store = locked.get_mut();
-                  let _ = purge_attachments(&mut store, now);
+                  let _ = run_periodic_purge(&mut store, now);
                 }
                 Err(_) => {}
               }

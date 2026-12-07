@@ -7,6 +7,7 @@ use agora_auth.close_auth;
 use agora_auth.open_auth;
 use agora_auth.sign_up;
 use agora_auth.start_session;
+use agora_http.run_periodic_purge;
 use agora_observe.short_sub;
 use agora_observe.status_class;
 use agora_observe.timestamp;
@@ -15,9 +16,13 @@ use agora_service.create_profile;
 use agora_service.default_post_limit;
 use agora_service.default_post_window;
 use agora_service.enable_attachments;
+use agora_service.follow;
+use agora_service.notifications;
 use agora_service.open_service;
+use agora_service.resolve_subject_subs;
 use agora_service.service_db_id;
 use agora_service.set_email_notification;
+use agora_service.subject_sub;
 use db.database.begin_tx;
 use db.database.close_database;
 use db.database.open_database;
@@ -235,11 +240,74 @@ pub fn seed_timeline() -> Int
   return 1;
 }
 
-pub fn unit_check() -> Int
-  intent "観測ユーティリティ（分類・短縮主体 ID・UTC 時刻）の契約を評価器とネイティブで確認する"
+fn unit_purge_and_subject_check() -> Result<Bool, Bool>
+  intent "定期回収で期限切れ通知がメモリと DB から削除され再起動後も復活しないことと、主体番号から sub への逆引きを確認する"
   requires none
   ensures none
-  effects console
+  effects fs
+{
+  let alice = bench_sub(11);
+  let bob = bench_sub(12);
+  let mut service = open_service("unit_purge_db", List.new(), default_post_limit(), default_post_window()).map_err(|e| false)?;
+  let pa = create_profile(&mut service, &alice, &"unit_alice", &"UnitAlice", 1000).map_err(|e| false)?;
+  let pb = create_profile(&mut service, &bob, &"unit_bob", &"UnitBob", 1000).map_err(|e| false)?;
+  let resolved_a = subject_sub(&mut service, pa.subject).map_err(|e| false)?;
+  if resolved_a != alice {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  let mut ids = List.new();
+  ids.push(pa.subject);
+  ids.push(pb.subject);
+  let resolved_list = resolve_subject_subs(&mut service, &ids).map_err(|e| false)?;
+  let first_ok = match resolved_list.get(0) {
+    Some(s) => s == alice,
+    None => false,
+  };
+  let second_ok = match resolved_list.get(1) {
+    Some(s) => s == bob,
+    None => false,
+  };
+  if resolved_list.len() != 2 || !first_ok || !second_ok {
+    let _ = close_service(service);
+    return Err(false);
+  }
+
+  let _ = follow(&mut service, &bob, &alice, 1000).map_err(|e| false)?;
+  let before = notifications(&mut service, &alice, 1000).map_err(|e| false)?;
+  if before.items.len() != 1 {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  // 保持期限（90 日 = 7,776,000 秒）超過後に定期回収を 1 周期実行
+  let purged = run_periodic_purge(&mut service, 1000 + 7776001);
+  if purged != 1 {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  // 期限前時刻で照会しても 0 件（メモリから削除済み）
+  let after_mem = notifications(&mut service, &alice, 1000).map_err(|e| false)?;
+  if !after_mem.items.is_empty() {
+    let _ = close_service(service);
+    return Err(false);
+  }
+  close_service(service).map_err(|e| false)?;
+
+  // 再起動相当で開き直し、DB からも削除されていることを確認
+  let mut reopened = open_service("unit_purge_db", List.new(), default_post_limit(), default_post_window()).map_err(|e| false)?;
+  let after_db = notifications(&mut reopened, &alice, 1000).map_err(|e| false)?;
+  close_service(reopened).map_err(|e| false)?;
+  if !after_db.items.is_empty() {
+    return Err(false);
+  }
+  return Ok(true);
+}
+
+pub fn unit_check() -> Int
+  intent "観測ユーティリティ・主体 ID 逆引き・定期通知回収の契約を評価器とネイティブで確認する"
+  requires none
+  ensures none
+  effects console, fs
 {
   let mut sample = Bytes.new();
   sample.push(171);
@@ -260,6 +328,10 @@ pub fn unit_check() -> Int
   if timestamp(0) != "1970-01-01T00:00:00.000Z" || timestamp(1700000000) != "2023-11-14T22:13:20.000Z" {
     console.log(&"bad timestamp");
     return 3;
+  }
+  if unit_purge_and_subject_check().is_err() {
+    console.log(&"bad purge_or_subject");
+    return 4;
   }
   console.log(&"stage7 unit ok");
   return 0;
