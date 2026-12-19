@@ -1,5 +1,12 @@
 # sigil-agora-post
 
+> **English summary** — An application-layer Sigil component providing an SNS (social networking service) like X or Threads: posts, follows, timelines, reactions and notifications. It proves that loosely coupled Sigil components can compose into a real service.
+>
+> Implementation stages 1-7 (contracts, posts, follows, reactions, notifications, attachments, deployment) are in place. DMs, search, trends and monetization are out of the initial scope.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 X や Threads のような SNS（ソーシャルネットワーキングサービス）を提供する、Sigil 部品群のアプリケーション層の部品。agora＝古代ギリシャで人々が集い、語り合った広場を名前の由来とし、post＝投稿を示す。
 
 ## 役割
