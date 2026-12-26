@@ -8,6 +8,8 @@ This repository is part of the Sigil family. Sigil is a programming language des
 
 Implementation stages 1-7 (contracts, posts, follows, reactions, notifications, attachments, deployment) are in place. DMs, search, trends and monetization are out of the initial scope.
 
+README.md is a short entrance only (what this is, role, status summary, safety/constraint highlights, minimal usage, how to run tests). The detailed per-stage records (scope, out-of-scope items, measurements, constraints, reproduction commands) live under docs/stages/. Do not read everything: read README.md, then only the stage document(s) relevant to your task, via the index in docs/README.md.
+
 ## Try it
 
 ```bash
@@ -15,14 +17,22 @@ git clone https://github.com/goodnasubi/sigil-agora-post
 cd sigil-agora-post
 ```
 
-Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+Build, test and usage commands are documented in the Japanese README.md (short entrance) and, per stage, in docs/stages/stage1.md through docs/stages/stage7.md; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
 
 ## Read next
 
-- README.md (Japanese)
+- README.md (Japanese, short entrance)
+- docs/README.md (Japanese index: topic -> which stage document to read)
+- docs/stages/stage1.md (contracts and state machine)
+- docs/stages/stage2.md (posts and profiles)
+- docs/stages/stage3.md (follows, blocks, timelines)
+- docs/stages/stage4.md (reactions and replies)
+- docs/stages/stage5.md (notifications)
+- docs/stages/stage6.md (image attachments)
+- docs/stages/stage7.md (end-to-end deployment, measurements, recovery)
 - contract.sigil
 - https://github.com/goodnasubi/sigil (ADR 0082)
 
 ## 日本語の要約
 
-このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
+このリポジトリの文書は主に日本語です。README.md は短い入口で、段ごとの詳細（対応範囲・未対応・実測・制約・再現コマンド）は docs/stages/ にあります。全文ではなく、関係する段の文書だけを docs/README.md の索引から選んで読んでください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
